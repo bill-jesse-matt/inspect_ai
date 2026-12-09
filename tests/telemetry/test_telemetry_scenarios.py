@@ -36,6 +36,7 @@ from inspect_ai._telemetry.correlator._registry import (
     build_registry,
     read_registrations,
 )
+from inspect_ai._telemetry.correlator._source import TETRAGON_METRICS_ENV
 from inspect_ai._telemetry.correlator._tetragon import parse_events
 from inspect_ai._telemetry.otel._mapping import SAMPLE_SPAN_NAME
 from inspect_ai.agent import react
@@ -220,8 +221,15 @@ def test_sample_containers_have_inspect_labels(
 # context and the stack running (prototypes/agent_telemetry/stack).
 
 STACK = SCENARIOS.parents[1] / "stack" / "compose.yaml"
+WORKLOADS = SCENARIOS.parent / "workloads.py"
 JAEGER = "http://localhost:16686"
 OTLP = "http://localhost:4318"
+TETRAGON_METRICS = "http://localhost:2112/metrics"
+STACK_CONTAINERS = [
+    "tetragon",
+    "agent-telemetry-collector-1",
+    "agent-telemetry-jaeger-1",
+]
 
 
 def stack_running(tetragon: bool) -> bool:
@@ -309,7 +317,14 @@ def wait_for_spans(
 ) -> list[JaegerSpan]:
     deadline = time.monotonic() + timeout
     while True:
-        spans = jaeger_spans(sample_uuid)
+        try:
+            spans = jaeger_spans(sample_uuid)
+        except httpx.HTTPStatusError as ex:
+            # Jaeger 2.23's query handler can panic on a trace that is still
+            # receiving spans; a later query succeeds.
+            if ex.response.status_code < 500 or time.monotonic() > deadline:
+                raise
+            spans = []
         if ready(spans) or time.monotonic() > deadline:
             return spans
         time.sleep(1)
@@ -615,3 +630,95 @@ def test_a_killed_correlator_leaves_no_tetra_getevents_running() -> None:
         assert wait_until(lambda: getevents_processes() == before, 5)
     finally:
         child.kill()
+
+
+def stack_state() -> list[tuple[str, int, str, bool]]:
+    """Each stack container's name, restart count, start time and whether it runs."""
+    result = sp.run(
+        ["docker", "inspect", *STACK_CONTAINERS],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    return [
+        (
+            c["Name"],
+            c["RestartCount"],
+            c["State"]["StartedAt"],
+            c["State"]["Running"],
+        )
+        for c in json.loads(result.stdout)
+    ]
+
+
+# Gaps from lost events, by whether they count the events.
+COUNTED_REASONS = {
+    "correlator_queue_full",
+    "correlator_export_full",
+    "tetragon_export_overflow",
+    "tetragon_ringbuf_lost",
+}
+DROP_REASONS = COUNTED_REASONS | {"tetragon_throttled", "correlator_behind"}
+
+
+@pytest.mark.slow
+def test_a_flood_leaves_a_gap_on_its_sample_and_nothing_crashes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Run alone or without -n: the flood's drops would affect concurrent tests."""
+    require_stack()
+    live_pipeline(monkeypatch, correlator=True)
+    monkeypatch.setenv("INSPECT_DOCKER_EXEC", "api")
+    monkeypatch.setenv(AGENT_TELEMETRY_ENV, "1")
+    monkeypatch.setenv(TETRAGON_METRICS_ENV, TETRAGON_METRICS)
+    before = stack_state()
+    seconds = 10
+    (log,) = eval(
+        f"{WORKLOADS}@burst_with_curl",
+        task_args={"seconds": seconds},
+        log_dir=str(tmp_path / "logs"),
+    )
+    assert log.status == "success", log.error
+    assert log.samples is not None
+    (sample,) = log.samples
+    assert sample.uuid is not None
+    (call,) = [
+        e for e in sample.events if isinstance(e, ToolEvent) and e.function == "bash"
+    ]
+    assert "curl 200" in str(call.result)
+
+    def ready(spans: list[JaegerSpan]) -> bool:
+        return any(
+            s.attributes.get("inspect.telemetry_gap.reason") in DROP_REASONS
+            for s in spans
+        ) and any(s.name == SAMPLE_SPAN_NAME for s in spans)
+
+    spans = wait_for_spans(sample.uuid, ready, timeout=60)
+    gaps = [s for s in spans if s.name == "telemetry_gap"]
+    reasons = {s.attributes["inspect.telemetry_gap.reason"] for s in gaps}
+    # Drops only: no correlator exited or was restarted.
+    assert reasons and reasons <= DROP_REASONS
+    for gap in gaps:
+        assert gap.parent_id == otel_sample_span_id(sample.uuid)
+        assert gap.attributes["inspect.telemetry.complete"] is False
+        if gap.attributes["inspect.telemetry_gap.reason"] in COUNTED_REASONS:
+            assert int(gap.attributes["inspect.telemetry_gap.dropped_events"]) > 0
+    # The gaps cover the flood: they overlap the call and lie within the sample,
+    # which ends after the sandbox is cleaned up.
+    call_start = call.timestamp.timestamp() * 1e9
+    assert call.completed is not None
+    call_end = call.completed.timestamp() * 1e9
+    assert any(g.start < call_end and g.end > call_start for g in gaps)
+    sample_start = sample.events[0].timestamp.timestamp() * 1e9
+    assert all(
+        sample_start - 2e9 <= g.start <= g.end <= call_end + 20e9 for g in gaps
+    ), [(g.start - sample_start, g.end - call_end) for g in gaps]
+    # The curl in the middle of the flood is either attributed or in a gap.
+    curls = [s for s in process_spans(spans) if s.name == "curl"]
+    curl_from = call_start + (seconds // 2 - 1) * 1e9
+    assert curls or any(g.start < call_end and g.end > curl_from for g in gaps)
+
+    after = stack_state()
+    assert after == before
+    assert all(running for _, _, _, running in after)
