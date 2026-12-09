@@ -35,7 +35,7 @@ METRICS_TIMEOUT = 2.0
 class _Window:
     start_ns: int
     end_ns: int
-    count: int
+    count: int | None
     opened_at: float
     last_at: float
 
@@ -74,6 +74,8 @@ class DropWindows:
         self._wall_clock_ns = wall_clock_ns
         self._lock = threading.Lock()
         self._windows: dict[tuple[DropSource, str | None], _Window] = {}
+        self._throttled: dict[str, int] = {}
+        """Start of the unreported part of each ongoing throttle, by container."""
         # Written only by the event reader.
         self.discarded = 0
         self.discarded_host = 0
@@ -96,21 +98,48 @@ class DropWindows:
         container: str | None,
         start_ns: int,
         end_ns: int,
-        count: int,
+        count: int | None,
     ) -> None:
         """Add dropped events to the window for their source and container."""
-        now = self._clock()
         with self._lock:
-            window = self._windows.get((source, container))
-            if window is None:
-                self._windows[(source, container)] = _Window(
-                    start_ns, end_ns, count, now, now
-                )
-            else:
-                window.start_ns = min(window.start_ns, start_ns)
-                window.end_ns = max(window.end_ns, end_ns)
+            self._add(source, container, start_ns, end_ns, count)
+
+    def throttle(self, container: str, started: bool, at: int) -> None:
+        """Start or stop a throttle of a container's events.
+
+        An ongoing throttle is reported as it continues, like other drops. A
+        stop without a start, as when the child started during a throttle,
+        adds nothing, since the time before the child started is a gap of its
+        own.
+        """
+        with self._lock:
+            if started:
+                self._throttled.setdefault(container, at)
+                return
+            start = self._throttled.pop(container, None)
+            if start is not None:
+                self._add("tetragon_throttle", container, start, max(start, at), None)
+
+    def _add(
+        self,
+        source: DropSource,
+        container: str | None,
+        start_ns: int,
+        end_ns: int,
+        count: int | None,
+    ) -> None:
+        now = self._clock()
+        window = self._windows.get((source, container))
+        if window is None:
+            self._windows[(source, container)] = _Window(
+                start_ns, end_ns, count, now, now
+            )
+        else:
+            window.start_ns = min(window.start_ns, start_ns)
+            window.end_ns = max(window.end_ns, end_ns)
+            if window.count is not None and count is not None:
                 window.count += count
-                window.last_at = now
+            window.last_at = now
 
     def take_due(self, everything: bool = False) -> list[EventsDropped]:
         """Remove and return the windows to report now.
@@ -122,7 +151,13 @@ class DropWindows:
             everything: Return all windows, as at shutdown.
         """
         now = self._clock()
+        now_ns = self._wall_clock_ns()
         with self._lock:
+            for container, start in self._throttled.items():
+                self._add(
+                    "tetragon_throttle", container, start, max(start, now_ns), None
+                )
+                self._throttled[container] = max(start, now_ns)
             due = [
                 key
                 for key, window in self._windows.items()

@@ -269,6 +269,15 @@ def run_child(
             if item is not None:
                 if item.kind == "event":
                     parsed = parse_events([item.line])
+                    for throttle in parsed.throttles:
+                        container = throttle.container_id
+                        if container is not None:
+                            drops.throttle(
+                                container,
+                                throttle.started,
+                                throttle.time or time.time_ns(),
+                            )
+                        correlator.counts["throttle_events"] += 1
                     for event in parsed.events:
                         correlator.event(event)
                         if event.time is not None and (

@@ -62,6 +62,7 @@ GapReason = Literal[
     "correlator_export_full",
     "tetragon_export_overflow",
     "tetragon_ringbuf_lost",
+    "tetragon_throttled",
 ]
 
 DROP_REASONS: dict[DropSource, GapReason] = {
@@ -69,6 +70,7 @@ DROP_REASONS: dict[DropSource, GapReason] = {
     "correlator_export": "correlator_export_full",
     "tetragon_export": "tetragon_export_overflow",
     "tetragon_ringbuf": "tetragon_ringbuf_lost",
+    "tetragon_throttle": "tetragon_throttled",
 }
 
 
@@ -246,7 +248,8 @@ class CorrelatorSupervisor:
 
     Events the child discards from its full queue, and those Tetragon's
     counters show it dropped, are gaps too. Events discarded from the child's
-    queue are gaps for the sample whose container they came from. Other drops,
+    queue, and Tetragon's throttling of a container, are gaps for the sample
+    whose container they came from. Other drops,
     by Tetragon or by the child's OTel export, can't be attributed, so they're
     gaps for every sample running at the time.
     """
@@ -546,7 +549,7 @@ class CorrelatorSupervisor:
                 )
                 if start <= end:
                     self._record_gap(uuid, start, end, reason, message.count)
-        self.dropped[message.source] += message.count
+        self.dropped[message.source] += message.count or 0
 
     def _close_gap(self) -> None:
         assert self._gap_start is not None

@@ -87,12 +87,17 @@ class SampleFinalized(BaseModel):
 
 
 DropSource = Literal[
-    "correlator_queue", "correlator_export", "tetragon_export", "tetragon_ringbuf"
+    "correlator_queue",
+    "correlator_export",
+    "tetragon_export",
+    "tetragon_ringbuf",
+    "tetragon_throttle",
 ]
 """Where events were dropped: the child's own queue, the child's OTel batch
 processors (spans and log records), Tetragon's export queue
-(`tetragon_notify_overflowed_events_total`), or the kernel ring buffer
-(`tetragon_observer_ringbuf_events_lost_total`)."""
+(`tetragon_notify_overflowed_events_total`), the kernel ring buffer
+(`tetragon_observer_ringbuf_events_lost_total`), or Tetragon's per-cgroup
+rate limit (`--cgroup-rate`), between its throttle start and stop events."""
 
 
 class EventsDropped(BaseModel):
@@ -102,7 +107,8 @@ class EventsDropped(BaseModel):
     source: DropSource
     start_ns: int
     end_ns: int
-    count: int
+    count: int | None
+    """`None` for throttling, which Tetragon doesn't count per cgroup."""
     container: str | None = None
     """Tetragon's truncated container ID of the dropped events, when known.
 

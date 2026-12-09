@@ -206,6 +206,31 @@ def test_unknown_invalid_and_malformed_lines_are_counted() -> None:
     }
 
 
+def test_throttle_events_give_the_container() -> None:
+    container = "ab" * 32
+    lines = [
+        json.dumps(
+            {
+                "process_throttle": {
+                    "type": kind,
+                    # As Tetragon v1.8.0 exports it, padded with NULs.
+                    "cgroup": f"docker-{container}.scope" + "\0" * 40,
+                },
+                "time": "2026-12-09T12:00:01Z",
+            }
+        )
+        for kind in ("THROTTLE_START", "THROTTLE_STOP")
+    ]
+    lines.append(json.dumps({"process_throttle": {"type": "THROTTLE_START"}}))
+    parsed = parse_events(lines)
+    assert [(t.started, t.container_id) for t in parsed.throttles] == [
+        (True, container),
+        (False, container),
+    ]
+    assert parsed.throttles[0].time == parse_time("2026-12-09T12:00:01Z")
+    assert dict(parsed.skipped) == {"malformed process_throttle": 1}
+
+
 def test_registry_joins_registrations_by_marker() -> None:
     registry = build_registry(
         read_records(FIXTURES / "scenarios/hello/registrations.jsonl")

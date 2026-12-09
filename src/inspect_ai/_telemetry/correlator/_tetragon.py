@@ -53,11 +53,33 @@ class Event(NamedTuple):
         return self.clone_flags is not None and bool(self.clone_flags & CLONE_PARENT)
 
 
+class Throttle(NamedTuple):
+    """A `process_throttle` event.
+
+    Tetragon sends one when its `--cgroup-rate` limit starts or stops dropping
+    a cgroup's process events.
+    """
+
+    started: bool
+    cgroup: str
+    time: int | None
+
+    @property
+    def container_id(self) -> str | None:
+        """The Docker container ID in the cgroup's name, if there is one."""
+        match = _CONTAINER_ID.search(self.cgroup)
+        return match.group(0) if match is not None else None
+
+
+_CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
+
+
 class ParsedEvents(NamedTuple):
     events: list[Event]
     skipped: Counter[str]
     """Lines that weren't parsed: unknown event types by type, `invalid JSON`, and
     `malformed <kind>` for known types with no process or a field of the wrong type."""
+    throttles: list[Throttle]
 
 
 def parse_events(lines: Iterable[str]) -> ParsedEvents:
@@ -68,6 +90,7 @@ def parse_events(lines: Iterable[str]) -> ParsedEvents:
     """
     events: list[Event] = []
     skipped: Counter[str] = Counter()
+    throttles: list[Throttle] = []
     for line in lines:
         if not line.strip():
             continue
@@ -80,6 +103,13 @@ def parse_events(lines: Iterable[str]) -> ParsedEvents:
             skipped["invalid JSON"] += 1
             continue
         kind = next((k for k in EVENT_KINDS if k in obj), None)
+        if kind is None and "process_throttle" in obj:
+            throttle = _parse_throttle(obj)
+            if throttle is None:
+                skipped["malformed process_throttle"] += 1
+            else:
+                throttles.append(throttle)
+            continue
         if kind is None:
             skipped[_unknown_type(obj)] += 1
             continue
@@ -88,7 +118,21 @@ def parse_events(lines: Iterable[str]) -> ParsedEvents:
             skipped[f"malformed {kind}"] += 1
         else:
             events.append(event)
-    return ParsedEvents(events, skipped)
+    return ParsedEvents(events, skipped, throttles)
+
+
+def _parse_throttle(obj: dict[str, Any]) -> Throttle | None:
+    body = obj["process_throttle"]
+    if not isinstance(body, dict) or not isinstance(body.get("cgroup"), str):
+        return None
+    kind = body.get("type")
+    if kind not in ("THROTTLE_START", "THROTTLE_STOP"):
+        return None
+    try:
+        time = _optional_time(obj.get("time"))
+    except _Malformed:
+        return None
+    return Throttle(kind == "THROTTLE_START", body["cgroup"], time)
 
 
 class PeekedEvent(NamedTuple):

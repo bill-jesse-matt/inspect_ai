@@ -824,6 +824,38 @@ def test_drop_windows_merge_per_container_until_quiet_or_too_long() -> None:
     assert [d.count for d in drops.take_due(everything=True)] == [4]
 
 
+def test_throttles_are_reported_while_they_last_and_when_they_stop() -> None:
+    clock = FakeClock()
+    now_ns = [1_000]
+    drops = DropWindows(
+        quiet=1.0, max_open=5.0, clock=clock, wall_clock_ns=lambda: now_ns[0]
+    )
+    # A stop without a start, from before the child was reading, adds nothing.
+    drops.throttle("c1", started=False, at=500)
+    drops.throttle("c1", started=True, at=900)
+    drops.throttle("c1", started=True, at=950)
+    reported: list[EventsDropped] = []
+    for _ in range(22):
+        clock.now += 0.5
+        now_ns[0] += 500
+        reported += drops.take_due()
+    # Reported every `max_open` seconds while it lasts, with no count.
+    assert [(d.source, d.container, d.count) for d in reported] == [
+        ("tetragon_throttle", "c1", None)
+    ] * 2
+    assert reported[0].start_ns == 900
+    assert reported[1].start_ns == reported[0].end_ns
+    drops.throttle("c1", started=False, at=now_ns[0] + 100)
+    clock.now += 1.0
+    (last,) = drops.take_due()
+    assert (last.start_ns, last.end_ns) == (reported[1].end_ns, now_ns[0] + 100)
+    drops.throttle("c2", started=True, at=now_ns[0])
+    now_ns[0] += 300
+    (open_at_shutdown,) = drops.take_due(everything=True)
+    assert open_at_shutdown.container == "c2"
+    assert open_at_shutdown.end_ns - open_at_shutdown.start_ns == 300
+
+
 def test_discarded_host_events_are_counted_but_not_reported() -> None:
     lines = (FIXTURES / "scenarios/hello/tetragon.jsonl").read_text().splitlines()
     drops = DropWindows(quiet=0)
@@ -833,7 +865,7 @@ def test_discarded_host_events_are_counted_but_not_reported() -> None:
     assert drops.discarded == len(lines)
     assert drops.discarded_host == hosts
     reported = drops.take_due()
-    assert sum(d.count for d in reported) == len(lines) - hosts
+    assert sum(d.count or 0 for d in reported) == len(lines) - hosts
     times = [e.time for e in parse_events(lines).events if e.process.container]
     assert min(d.start_ns for d in reported) == min(t for t in times if t)
     assert max(d.end_ns for d in reported) == max(t for t in times if t)
@@ -928,7 +960,7 @@ def test_records_the_otel_sdk_drops_are_counted(
         (report,) = drops.take_due(everything=True)
         assert (report.source, report.container) == ("correlator_export", None)
         assert (report.start_ns, report.end_ns) == (1_000, 2_000)
-        assert 12 <= report.count <= 20
+        assert report.count is not None and 12 <= report.count <= 20
         assert counter.stats() == {"correlator_export_dropped": report.count}
         counter.poll(drops)
         assert drops.take_due(everything=True) == []
@@ -1003,11 +1035,72 @@ def test_a_full_queue_discards_events_and_reports_them_by_container() -> None:
     assert {m.source for m in reported} == {"correlator_queue"}
     containers = {e.process.container for e in parse_events(lines).events} - {None}
     assert {m.container for m in reported} == containers
-    assert sum(m.count for m in reported) == drops.discarded - drops.discarded_host
+    assert sum(m.count or 0 for m in reported) == drops.discarded - drops.discarded_host
     final = messages[-1]
     assert isinstance(final, Stats)
     assert final.counts["discarded_events"] == drops.discarded
     assert final.counts["events"] == total - drops.discarded
+
+
+def test_the_child_reports_a_throttled_container() -> None:
+    container = "cd" * 32
+    lines = [
+        json.dumps(
+            {
+                "process_throttle": {
+                    "type": kind,
+                    "cgroup": f"/system.slice/docker-{container}.scope",
+                },
+                "time": at,
+            }
+        )
+        for kind, at in (
+            ("THROTTLE_START", "2026-12-09T12:00:01Z"),
+            ("THROTTLE_STOP", "2026-12-09T12:00:03Z"),
+        )
+    ]
+    source = [
+        sys.executable,
+        "-c",
+        "import sys; print(sys.argv[1]); sys.stdout.flush(); sys.stdin.read()",
+        "\n".join(lines),
+    ]
+    read_fd, write_fd = os.pipe()
+    stdin, to_child = os.fdopen(read_fd, "r"), os.fdopen(write_fd, "w")
+    stdout = io.StringIO()
+    result: list[int] = []
+    thread = threading.Thread(
+        target=lambda: result.append(
+            run_child(
+                source,
+                ListSink(),
+                stdin=stdin,
+                stdout=stdout,
+                tick_interval=0.05,
+                drop_windows=DropWindows(quiet=0.05),
+                drop_interval=0.05,
+            )
+        )
+    )
+    thread.start()
+    try:
+        wait_for(
+            lambda: any(isinstance(m, EventsDropped) for m in child_messages(stdout))
+        )
+        to_child.write(encode(Shutdown()))
+        to_child.flush()
+        thread.join(timeout=10)
+    finally:
+        to_child.close()
+    assert result == [0]
+    (dropped,) = [m for m in child_messages(stdout) if isinstance(m, EventsDropped)]
+    assert dropped == EventsDropped(
+        source="tetragon_throttle",
+        container=container,
+        start_ns=parse_time("2026-12-09T12:00:01Z"),
+        end_ns=parse_time("2026-12-09T12:00:03Z"),
+        count=None,
+    )
 
 
 def test_the_child_reports_tetragons_drops_including_at_shutdown() -> None:
@@ -1051,7 +1144,7 @@ def test_the_child_reports_tetragons_drops_including_at_shutdown() -> None:
     reported = [m for m in messages if isinstance(m, EventsDropped)]
     assert {(m.source, m.container) for m in reported} == {("tetragon_export", None)}
     # Every increase after the first read is reported, the last at shutdown.
-    assert sum(m.count for m in reported) == (reads[0] - 1) * 10
+    assert sum(m.count or 0 for m in reported) == (reads[0] - 1) * 10
     final = messages[-1]
     assert isinstance(final, Stats)
     assert final.counts["tetragon_export_dropped"] == (reads[0] - 1) * 10
