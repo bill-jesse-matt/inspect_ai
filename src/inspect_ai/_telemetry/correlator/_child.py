@@ -19,7 +19,7 @@ from typing import IO, Any, Callable, Literal, NamedTuple, Sequence
 from pydantic import BaseModel
 
 from .._registrations import ExecFinished, ExecRegistration, ExecStarted
-from ._drops import DropWindows, TetragonDrops
+from ._drops import DropCounter, DropWindows
 from ._live import (
     EventOutput,
     LiveCorrelator,
@@ -167,7 +167,7 @@ def run_child(
     ready_wait: float = 1.0,
     correlator: LiveCorrelator | None = None,
     max_queued: int = DEFAULT_MAX_QUEUED,
-    tetragon_drops: TetragonDrops | None = None,
+    drop_counters: Sequence[DropCounter] = (),
     drop_windows: DropWindows | None = None,
     drop_interval: float = DEFAULT_DROP_INTERVAL,
 ) -> int:
@@ -189,7 +189,8 @@ def run_child(
         ready_wait: Seconds to wait for the first event before sending `ready`.
         correlator: The correlator to use; by default, one writing to `sink`.
         max_queued: Items the queue holds before Tetragon events are discarded.
-        tetragon_drops: Reads Tetragon's drop counters, if they are watched.
+        drop_counters: Count events dropped outside the queue, such as by
+            Tetragon; polled every `drop_interval` seconds.
         drop_windows: Collects drops until they're reported; a new one by default.
         drop_interval: Seconds between drop reports.
 
@@ -226,17 +227,12 @@ def run_child(
         _report_drops,
         "correlator-drop-reporter",
         drops,
-        tetragon_drops,
+        drop_counters,
         output,
         drop_interval,
         stop_reporter,
     )
     logger.info(f"Reading Tetragon events with: {' '.join(source_command)}")
-    if tetragon_drops is None:
-        logger.info(
-            "Tetragon's drop counters aren't watched; set INSPECT_TETRAGON_METRICS "
-            "to record the events Tetragon drops as gaps."
-        )
     # Ready once the stream delivers its first event, or after a wait, since
     # Tetragon may have nothing to report.
     ready_at: float | None = time.monotonic() + ready_wait
@@ -252,11 +248,8 @@ def run_child(
             discarded_events=drops.discarded,
             discarded_host_events=drops.discarded_host,
         )
-        if tetragon_drops is not None:
-            counts.update(
-                {f"{s}_dropped": n for s, n in tetragon_drops.totals.items()},
-                metrics_errors=tetragon_drops.errors,
-            )
+        for counter in drop_counters:
+            counts.update(counter.stats())
         return counts
 
     try:
@@ -324,8 +317,8 @@ def run_child(
         reporter.join()
     _send_finalized(correlator, output)
     # Drops from the last interval, so none are lost at shutdown.
-    if tetragon_drops is not None:
-        tetragon_drops.poll(drops)
+    for counter in drop_counters:
+        counter.poll(drops)
     for message in drops.take_due(everything=True):
         output.send(message)
     output.send(Stats(counts=stats()))
@@ -393,14 +386,14 @@ def _read_source(
 
 def _report_drops(
     drops: DropWindows,
-    tetragon_drops: TetragonDrops | None,
+    drop_counters: Sequence[DropCounter],
     output: "_Output",
     interval: float,
     stop: threading.Event,
 ) -> None:
     while not stop.wait(interval):
-        if tetragon_drops is not None:
-            tetragon_drops.poll(drops)
+        for counter in drop_counters:
+            counter.poll(drops)
         for message in drops.take_due():
             output.send(message)
 

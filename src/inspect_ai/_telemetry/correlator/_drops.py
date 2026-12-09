@@ -12,7 +12,7 @@ import time
 import urllib.request
 from dataclasses import dataclass
 from logging import getLogger
-from typing import Callable
+from typing import Callable, Protocol
 
 from ._protocol import DropSource, EventsDropped
 from ._tetragon import peek_event
@@ -38,6 +38,18 @@ class _Window:
     count: int
     opened_at: float
     last_at: float
+
+
+class DropCounter(Protocol):
+    """Reads a count of dropped events; polled from the child's drop reporter."""
+
+    def poll(self, drops: "DropWindows") -> None:
+        """Add the drops since the previous poll to `drops`."""
+        ...
+
+    def stats(self) -> dict[str, int]:
+        """Totals for the child's `stats` messages."""
+        ...
 
 
 class DropWindows:
@@ -182,6 +194,12 @@ class TetragonDrops:
             TETRAGON_DROP_COUNTERS.values(), 0
         )
         """Events dropped by Tetragon since the first read, by source."""
+
+    def stats(self) -> dict[str, int]:
+        return {
+            **{f"{source}_dropped": n for source, n in self.totals.items()},
+            "metrics_errors": self.errors,
+        }
 
     def poll(self, drops: DropWindows) -> None:
         now = self._wall_clock_ns()

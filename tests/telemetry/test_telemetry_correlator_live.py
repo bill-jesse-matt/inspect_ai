@@ -9,12 +9,13 @@ import sys
 import threading
 import time
 from datetime import datetime, timezone
-from typing import Callable, NamedTuple
+from typing import Callable, NamedTuple, Sequence
 
 import pytest
 from opentelemetry.sdk._logs import ReadableLogRecord
 from opentelemetry.sdk._logs.export import (
     InMemoryLogRecordExporter,
+    LogRecordExportResult,
     SimpleLogRecordProcessor,
 )
 from opentelemetry.sdk.trace import ReadableSpan
@@ -44,7 +45,11 @@ from inspect_ai._telemetry.correlator._drops import (
     TetragonDrops,
     parse_drop_counters,
 )
-from inspect_ai._telemetry.correlator._export import CLOSE_TIMEOUT, OTelSink
+from inspect_ai._telemetry.correlator._export import (
+    CLOSE_TIMEOUT,
+    ExportDrops,
+    OTelSink,
+)
 from inspect_ai._telemetry.correlator._incremental import IncrementalAttribution
 from inspect_ai._telemetry.correlator._live import (
     EventOutput,
@@ -892,6 +897,46 @@ def test_tetragon_drops_become_windows_between_reads() -> None:
     assert tetragon.totals == {"tetragon_export": 57, "tetragon_ringbuf": 3}
 
 
+def test_records_the_otel_sdk_drops_are_counted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OTEL_PYTHON_SDK_INTERNAL_METRICS_ENABLED", raising=False)
+    release = threading.Event()
+
+    class BlockedExporter(InMemoryLogRecordExporter):
+        def export(self, batch: Sequence[ReadableLogRecord]) -> LogRecordExportResult:
+            release.wait(timeout=10)
+            return super().export(batch)
+
+    now = [1_000]
+    counter = ExportDrops(wall_clock_ns=lambda: now[0])
+    processors = counter.processors(
+        InMemorySpanExporter(),
+        BlockedExporter(),
+        schedule_delay_millis=10,
+        max_queue_size=4,
+    )
+    assert "OTEL_PYTHON_SDK_INTERNAL_METRICS_ENABLED" not in os.environ
+    providers = Providers(processors, CORRELATOR_EMITTER)
+    try:
+        for i in range(20):
+            providers.logger.emit(body=str(i))
+        now[0] = 2_000
+        drops = DropWindows()
+        counter.poll(drops)
+        # At most 4 records wait in the queue and 4 in the blocked export.
+        (report,) = drops.take_due(everything=True)
+        assert (report.source, report.container) == ("correlator_export", None)
+        assert (report.start_ns, report.end_ns) == (1_000, 2_000)
+        assert 12 <= report.count <= 20
+        assert counter.stats() == {"correlator_export_dropped": report.count}
+        counter.poll(drops)
+        assert drops.take_due(everything=True) == []
+    finally:
+        release.set()
+        providers.shutdown(5)
+
+
 def child_messages(stdout: io.StringIO) -> list[BaseModel]:
     messages = [decode_child_message(line) for line in stdout.getvalue().splitlines()]
     return [m for m in messages if m is not None]
@@ -985,7 +1030,7 @@ def test_the_child_reports_tetragons_drops_including_at_shutdown() -> None:
                 stdin=stdin,
                 stdout=stdout,
                 tick_interval=0.05,
-                tetragon_drops=tetragon,
+                drop_counters=[tetragon],
                 drop_windows=DropWindows(quiet=0.05),
                 drop_interval=0.05,
             )

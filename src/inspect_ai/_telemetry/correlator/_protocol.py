@@ -86,8 +86,11 @@ class SampleFinalized(BaseModel):
     sample_uuid: str
 
 
-DropSource = Literal["correlator_queue", "tetragon_export", "tetragon_ringbuf"]
-"""Where events were dropped: the child's own queue, Tetragon's export queue
+DropSource = Literal[
+    "correlator_queue", "correlator_export", "tetragon_export", "tetragon_ringbuf"
+]
+"""Where events were dropped: the child's own queue, the child's OTel batch
+processors (spans and log records), Tetragon's export queue
 (`tetragon_notify_overflowed_events_total`), or the kernel ring buffer
 (`tetragon_observer_ringbuf_events_lost_total`)."""
 
@@ -103,7 +106,7 @@ class EventsDropped(BaseModel):
     container: str | None = None
     """Tetragon's truncated container ID of the dropped events, when known.
 
-    Known only for the child's own queue; Tetragon's counters can't tell which
+    Known only for the child's own queue; the other counts can't tell which
     containers lost events, so `None` means any sample running at the time.
     """
 

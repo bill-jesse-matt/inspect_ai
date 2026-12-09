@@ -10,10 +10,16 @@ record, correction and missing root is also a log record in its span's context.
 
 import json
 import os
+import time
 from logging import getLogger
+from typing import Callable
 
 from opentelemetry._logs import SeverityNumber
 from opentelemetry.context import Context
+from opentelemetry.sdk._logs.export import BatchLogRecordProcessor, LogRecordExporter
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter
 from opentelemetry.trace import Status, StatusCode
 from opentelemetry.util.types import AttributeValue
 
@@ -28,11 +34,13 @@ from ..otel._setup import (
     CORRELATOR_EMITTER,
     HARNESS_EMITTER,
     TELEMETRY_COMPLETE_ATTRIBUTE,
+    Processors,
     Providers,
     otlp_processors,
     span_context,
 )
 from ._attribute import ProcessAttribution
+from ._drops import DropWindows
 from ._live import EventOutput, ProcessSpan, RootMissingOutput
 from ._records import ROOT_MISSING_TYPE
 from ._tetragon import Process
@@ -47,6 +55,96 @@ SCHEDULE_DELAY_MILLIS = 500
 CLOSE_TIMEOUT = 3.0
 """Seconds to export what is queued when closing, so run end doesn't wait long
 for an unreachable collector."""
+
+
+# Without it, the SDK's batch processors don't count the items they drop.
+_INTERNAL_METRICS_ENV = "OTEL_PYTHON_SDK_INTERNAL_METRICS_ENABLED"
+_PROCESSED_METRICS = (
+    "otel.sdk.processor.span.processed",
+    "otel.sdk.processor.log.processed",
+)
+
+
+class ExportDrops:
+    """Counts the spans and log records the sink's batch processors drop.
+
+    A batch processor drops its oldest item when its queue (2,048 by default)
+    is full, which happens when records are made faster than the exporter
+    sends them. The SDK counts these drops in its own metrics, read here from
+    an in-memory reader.
+    """
+
+    def __init__(self, wall_clock_ns: Callable[[], int] = time.time_ns) -> None:
+        self._reader = InMemoryMetricReader()
+        self._meter_provider = MeterProvider(metric_readers=[self._reader])
+        self._wall_clock_ns = wall_clock_ns
+        self._previous = 0
+        self._previous_ns = wall_clock_ns()
+        self._dropped = 0
+
+    def processors(
+        self,
+        spans: SpanExporter,
+        logs: LogRecordExporter,
+        schedule_delay_millis: int | None = SCHEDULE_DELAY_MILLIS,
+        max_queue_size: int | None = None,
+    ) -> Processors:
+        """Return batch processors whose drops this counts."""
+        batch_size = None if max_queue_size is None else min(max_queue_size, 512)
+        # The SDK reads the variable when a processor is created; this process
+        # is the correlator's own, and no other thread runs SDK code yet.
+        previous = os.environ.get(_INTERNAL_METRICS_ENV)
+        os.environ[_INTERNAL_METRICS_ENV] = "true"
+        try:
+            return Processors(
+                BatchSpanProcessor(
+                    spans,
+                    max_queue_size=max_queue_size,
+                    schedule_delay_millis=schedule_delay_millis,
+                    max_export_batch_size=batch_size,
+                    meter_provider=self._meter_provider,
+                ),
+                BatchLogRecordProcessor(
+                    logs,
+                    max_queue_size=max_queue_size,
+                    schedule_delay_millis=schedule_delay_millis,
+                    max_export_batch_size=batch_size,
+                    meter_provider=self._meter_provider,
+                ),
+            )
+        finally:
+            if previous is None:
+                del os.environ[_INTERNAL_METRICS_ENV]
+            else:
+                os.environ[_INTERNAL_METRICS_ENV] = previous
+
+    def poll(self, drops: DropWindows) -> None:
+        """Add the drops since the previous poll to `drops`."""
+        now = self._wall_clock_ns()
+        data = self._reader.get_metrics_data()
+        total = 0
+        for resource in data.resource_metrics if data is not None else []:
+            for scope in resource.scope_metrics:
+                for metric in scope.metrics:
+                    if metric.name not in _PROCESSED_METRICS:
+                        continue
+                    for point in metric.data.data_points:
+                        attributes = point.attributes or {}
+                        if attributes.get("error.type") == "queue_full":
+                            total += int(getattr(point, "value", 0))
+        if total > self._previous:
+            self._dropped += total - self._previous
+            drops.add(
+                "correlator_export",
+                None,
+                self._previous_ns,
+                now,
+                total - self._previous,
+            )
+        self._previous, self._previous_ns = total, now
+
+    def stats(self) -> dict[str, int]:
+        return {"correlator_export_dropped": self._dropped}
 
 
 class OTelSink:

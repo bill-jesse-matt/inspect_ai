@@ -109,19 +109,38 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def _live(args: argparse.Namespace) -> int:
     from ._child import JsonlSink, MultiSink, run_child
-    from ._drops import TetragonDrops
+    from ._drops import DropCounter, TetragonDrops
 
     logging.basicConfig(
         stream=sys.stderr, level=logging.INFO, format="%(levelname)s %(message)s"
     )
     with ExitStack() as stack:
         sinks: list[RecordSink] = []
+        counters: list[DropCounter] = []
         if args.records:
             sinks.append(JsonlSink(stack.enter_context(open(args.records, "a"))))
         if args.otlp:
-            from ._export import OTelSink
+            from opentelemetry.exporter.otlp.proto.http._log_exporter import (
+                OTLPLogExporter,
+            )
+            from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
+                OTLPSpanExporter,
+            )
 
-            sinks.append(OTelSink())
+            from ..otel._setup import CORRELATOR_EMITTER, Providers
+            from ._export import ExportDrops, OTelSink
+
+            export_drops = ExportDrops()
+            processors = export_drops.processors(OTLPSpanExporter(), OTLPLogExporter())
+            sinks.append(OTelSink(Providers(processors, CORRELATOR_EMITTER)))
+            counters.append(export_drops)
+        if args.metrics:
+            counters.append(TetragonDrops(args.metrics))
+        else:
+            logging.info(
+                "Tetragon's drop counters aren't watched; set INSPECT_TETRAGON_METRICS "
+                "to record the events Tetragon drops as gaps."
+            )
         sink = MultiSink(sinks)
         correlator = LiveCorrelator(
             sink,
@@ -137,7 +156,7 @@ def _live(args: argparse.Namespace) -> int:
             stdout=sys.stdout,
             correlator=correlator,
             max_queued=args.max_queued,
-            tetragon_drops=TetragonDrops(args.metrics) if args.metrics else None,
+            drop_counters=counters,
         )
 
 
