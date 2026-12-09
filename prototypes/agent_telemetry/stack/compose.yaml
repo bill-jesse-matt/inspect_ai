@@ -27,6 +27,9 @@ services:
       - --enable-ancestors=base
       - --enable-process-ns
       - --metrics-server=:2112
+      # The default, 10,000, overflowed within a second of an exec flood. Each listener (the
+      # export file and each `tetra getevents`) has its own queue of this size.
+      - --event-queue-size=100000
       # Policies in this directory are loaded at each start.
       - --tracing-policy-dir=/etc/tetragon/tetragon.tp.d
     volumes:
