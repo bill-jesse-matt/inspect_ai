@@ -247,7 +247,14 @@ class OTelGapExporter:
             otlp_processors(SCHEDULE_DELAY_MILLIS), HARNESS_EMITTER
         )
 
-    def gap(self, sample_uuid: str, start_ns: int, end_ns: int, reason: str) -> None:
+    def gap(
+        self,
+        sample_uuid: str,
+        start_ns: int,
+        end_ns: int,
+        reason: str,
+        dropped: int | None = None,
+    ) -> None:
         attributes: dict[str, AttributeValue] = {
             "inspect.sample.uuid": sample_uuid,
             "inspect.telemetry_gap.reason": reason,
@@ -255,6 +262,13 @@ class OTelGapExporter:
             # The root span may have been exported with `true` before the gap.
             TELEMETRY_COMPLETE_ATTRIBUTE: False,
         }
+        if dropped is not None:
+            attributes["inspect.telemetry_gap.dropped_events"] = dropped
+        body = (
+            f"No live process telemetry for {(end_ns - start_ns) / 1e9:.1f} s ({reason})."
+            if dropped is None
+            else f"{dropped} events dropped over {(end_ns - start_ns) / 1e9:.1f} s ({reason})."
+        )
         parent = span_context(
             _trace_id(sample_uuid), int(otel_sample_span_id(sample_uuid), 16)
         )
@@ -272,7 +286,7 @@ class OTelGapExporter:
             context=parent,
             severity_number=SeverityNumber.WARN,
             event_name=GAP_SPAN,
-            body=f"No live process telemetry for {(end_ns - start_ns) / 1e9:.1f} s ({reason}).",
+            body=body,
             attributes=attributes,
         )
 

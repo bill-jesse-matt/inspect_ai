@@ -9,6 +9,7 @@ from typing import Sequence, TextIO
 from inspect_ai._util.file import file
 
 from ._attribute import DEFAULT_CLOCK_TOLERANCE
+from ._child import DEFAULT_MAX_QUEUED
 from ._live import (
     DEFAULT_HOLD,
     DEFAULT_MAX_SAMPLE_AGE,
@@ -75,6 +76,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Send process spans and records over OTLP/HTTP (needs the telemetry extra)",
     )
+    live.add_argument(
+        "--metrics",
+        help="URL of Tetragon's Prometheus metrics, to record the events it drops",
+    )
+    live.add_argument("--max-queued", type=int, default=DEFAULT_MAX_QUEUED)
     live.add_argument("--hold", type=float, default=DEFAULT_HOLD)
     live.add_argument("--root-grace", type=float, default=DEFAULT_ROOT_GRACE)
     live.add_argument("--sample-grace", type=float, default=DEFAULT_SAMPLE_GRACE)
@@ -103,6 +109,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def _live(args: argparse.Namespace) -> int:
     from ._child import JsonlSink, MultiSink, run_child
+    from ._drops import TetragonDrops
 
     logging.basicConfig(
         stream=sys.stderr, level=logging.INFO, format="%(levelname)s %(message)s"
@@ -129,6 +136,8 @@ def _live(args: argparse.Namespace) -> int:
             stdin=sys.stdin,
             stdout=sys.stdout,
             correlator=correlator,
+            max_queued=args.max_queued,
+            tetragon_drops=TetragonDrops(args.metrics) if args.metrics else None,
         )
 
 

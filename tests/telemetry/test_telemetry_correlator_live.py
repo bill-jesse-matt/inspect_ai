@@ -39,6 +39,11 @@ from inspect_ai._telemetry._registrations import (
 )
 from inspect_ai._telemetry.correlator._attribute import ProcessAttribution, correlate
 from inspect_ai._telemetry.correlator._child import run_child
+from inspect_ai._telemetry.correlator._drops import (
+    DropWindows,
+    TetragonDrops,
+    parse_drop_counters,
+)
 from inspect_ai._telemetry.correlator._export import CLOSE_TIMEOUT, OTelSink
 from inspect_ai._telemetry.correlator._incremental import IncrementalAttribution
 from inspect_ai._telemetry.correlator._live import (
@@ -49,6 +54,7 @@ from inspect_ai._telemetry.correlator._live import (
 )
 from inspect_ai._telemetry.correlator._protocol import (
     ContainerKnown,
+    EventsDropped,
     Heartbeat,
     HeartbeatRequest,
     Ready,
@@ -67,7 +73,12 @@ from inspect_ai._telemetry.correlator._registry import (
     build_registry,
     exec_info,
 )
-from inspect_ai._telemetry.correlator._tetragon import Event, parse_events, parse_time
+from inspect_ai._telemetry.correlator._tetragon import (
+    Event,
+    parse_events,
+    parse_time,
+    peek_event,
+)
 from inspect_ai._telemetry.otel._setup import (
     CORRELATOR_EMITTER,
     Processors,
@@ -755,6 +766,250 @@ def test_the_child_exits_with_1_when_the_event_stream_ends() -> None:
             tick_interval=0.05,
         )
     assert code == 1
+
+
+# Bounding the child's queue, and reporting dropped events.
+
+
+def test_peek_event_reads_the_time_and_container_of_both_line_formats() -> None:
+    files = [FIXTURES / "scenarios" / name / "tetragon.jsonl" for name in SCENARIOS]
+    files += [
+        path
+        for path in (FIXTURES / "tetragon").glob("phase*.jsonl")
+        if not path.stem.endswith(("-registrations", "-metrics"))
+    ]
+    lines = [line for path in files for line in path.read_text().splitlines()]
+    for line in lines:
+        (event,) = parse_events([line]).events
+        expected = (event.time, event.process.container)
+        assert tuple(peek_event(line)) == expected
+        # `tetra getevents` puts a space after commas; the export file doesn't.
+        spaced = json.dumps(json.loads(line), separators=(", ", ":"))
+        assert tuple(peek_event(spaced)) == expected
+    hosts = [line for line in lines if peek_event(line).container is None]
+    assert hosts, "the fixtures have processes outside containers"
+
+
+def test_drop_windows_merge_per_container_until_quiet_or_too_long() -> None:
+    clock = FakeClock()
+    drops = DropWindows(quiet=1.0, max_open=5.0, clock=clock)
+    drops.add("correlator_queue", "a", 10, 20, 1)
+    drops.add("correlator_queue", "a", 5, 15, 2)
+    drops.add("correlator_queue", "b", 30, 30, 1)
+    clock.now += 0.5
+    drops.add("correlator_queue", "b", 40, 40, 1)
+    assert drops.take_due() == []
+    clock.now += 0.5
+    assert drops.take_due() == [
+        EventsDropped(
+            source="correlator_queue", container="a", start_ns=5, end_ns=20, count=3
+        )
+    ]
+    # Drops that never stop are reported every `max_open` seconds.
+    for _ in range(11):
+        clock.now += 0.5
+        drops.add("tetragon_export", None, 50, 60, 1)
+    due = drops.take_due()
+    assert [(d.source, d.container, d.count) for d in due] == [
+        ("correlator_queue", "b", 2),
+        ("tetragon_export", None, 11),
+    ]
+    drops.add("tetragon_ringbuf", None, 70, 80, 4)
+    assert drops.take_due() == []
+    assert [d.count for d in drops.take_due(everything=True)] == [4]
+
+
+def test_discarded_host_events_are_counted_but_not_reported() -> None:
+    lines = (FIXTURES / "scenarios/hello/tetragon.jsonl").read_text().splitlines()
+    drops = DropWindows(quiet=0)
+    for line in lines:
+        drops.discard(line)
+    hosts = sum(peek_event(line).container is None for line in lines)
+    assert drops.discarded == len(lines)
+    assert drops.discarded_host == hosts
+    reported = drops.take_due()
+    assert sum(d.count for d in reported) == len(lines) - hosts
+    times = [e.time for e in parse_events(lines).events if e.process.container]
+    assert min(d.start_ns for d in reported) == min(t for t in times if t)
+    assert max(d.end_ns for d in reported) == max(t for t in times if t)
+
+
+METRICS = """\
+# HELP tetragon_notify_overflowed_events_total The total number of events dropped.
+# TYPE tetragon_notify_overflowed_events_total counter
+tetragon_notify_overflowed_events_total {overflow}
+tetragon_observer_ringbuf_events_lost_total{{map="a"}} {lost}
+tetragon_observer_ringbuf_events_lost_total{{map="b"}} 1
+tetragon_observer_ringbuf_events_received_total 99999
+"""
+
+
+def test_parse_drop_counters_sums_series_and_requires_both() -> None:
+    assert parse_drop_counters(METRICS.format(overflow=5, lost=2)) == {
+        "tetragon_notify_overflowed_events_total": 5.0,
+        "tetragon_observer_ringbuf_events_lost_total": 3.0,
+    }
+    with pytest.raises(ValueError, match="tetragon_notify_overflowed_events_total"):
+        parse_drop_counters("tetragon_observer_ringbuf_events_lost_total 0\n")
+
+
+def test_tetragon_drops_become_windows_between_reads() -> None:
+    pages: list[str | Exception] = [
+        METRICS.format(overflow=100, lost=0),
+        METRICS.format(overflow=100, lost=0),
+        METRICS.format(overflow=130, lost=2),
+        OSError("refused"),
+        METRICS.format(overflow=150, lost=2),
+        # Tetragon restarted, so its counters started again.
+        METRICS.format(overflow=7, lost=0),
+    ]
+    now = [1_000]
+
+    def fetch(url: str) -> str:
+        page = pages.pop(0)
+        if isinstance(page, Exception):
+            raise page
+        return page
+
+    tetragon = TetragonDrops(
+        "http://t/metrics", fetch=fetch, wall_clock_ns=lambda: now[0]
+    )
+    drops = DropWindows()
+    reported: list[EventsDropped] = []
+    for _ in range(6):
+        tetragon.poll(drops)
+        reported += drops.take_due(everything=True)
+        now[0] += 1_000
+    assert [(d.source, d.start_ns, d.end_ns, d.count) for d in reported] == [
+        ("tetragon_export", 2_000, 3_000, 30),
+        ("tetragon_ringbuf", 2_000, 3_000, 2),
+        # The failed read's interval is in the next window.
+        ("tetragon_export", 3_000, 5_000, 20),
+        ("tetragon_export", 5_000, 6_000, 7),
+        ("tetragon_ringbuf", 5_000, 6_000, 1),
+    ]
+    assert tetragon.errors == 1
+    assert tetragon.totals == {"tetragon_export": 57, "tetragon_ringbuf": 3}
+
+
+def child_messages(stdout: io.StringIO) -> list[BaseModel]:
+    messages = [decode_child_message(line) for line in stdout.getvalue().splitlines()]
+    return [m for m in messages if m is not None]
+
+
+def test_a_full_queue_discards_events_and_reports_them_by_container() -> None:
+    fixture = FIXTURES / "scenarios/hello"
+    lines = (fixture / "tetragon.jsonl").read_text().splitlines()
+    copies = 20
+    source = [
+        sys.executable,
+        "-c",
+        "import sys; sys.stdout.write(open(sys.argv[1]).read() * int(sys.argv[2])); "
+        "sys.stdout.flush(); sys.stdin.read()",
+        str(fixture / "tetragon.jsonl"),
+        str(copies),
+    ]
+    read_fd, write_fd = os.pipe()
+    stdin, to_child = os.fdopen(read_fd, "r"), os.fdopen(write_fd, "w")
+    stdout = io.StringIO()
+    correlator = BlockingCorrelator()
+    drops = DropWindows(quiet=0.05)
+    max_queued = 10
+    result: list[int] = []
+    thread = threading.Thread(
+        target=lambda: result.append(
+            run_child(
+                source,
+                correlator._sink,
+                stdin=stdin,
+                stdout=stdout,
+                tick_interval=0.05,
+                stats_interval=0.1,
+                correlator=correlator,
+                max_queued=max_queued,
+                drop_windows=drops,
+                drop_interval=0.05,
+            )
+        )
+    )
+    thread.start()
+    total = len(lines) * copies
+    try:
+        # The worker holds the second event; the queue then fills, and the
+        # rest of the stream is discarded.
+        wait_for(lambda: drops.discarded == total - 2 - max_queued)
+        correlator.release.set()
+        wait_for(
+            lambda: any(
+                isinstance(m, Stats)
+                and m.counts.get("queue_depth_peak", 0) >= max_queued
+                for m in child_messages(stdout)
+            )
+        )
+        to_child.write(encode(Shutdown()))
+        to_child.flush()
+        thread.join(timeout=10)
+    finally:
+        correlator.release.set()
+        to_child.close()
+    assert result == [0]
+    messages = child_messages(stdout)
+    reported = [m for m in messages if isinstance(m, EventsDropped)]
+    assert {m.source for m in reported} == {"correlator_queue"}
+    containers = {e.process.container for e in parse_events(lines).events} - {None}
+    assert {m.container for m in reported} == containers
+    assert sum(m.count for m in reported) == drops.discarded - drops.discarded_host
+    final = messages[-1]
+    assert isinstance(final, Stats)
+    assert final.counts["discarded_events"] == drops.discarded
+    assert final.counts["events"] == total - drops.discarded
+
+
+def test_the_child_reports_tetragons_drops_including_at_shutdown() -> None:
+    reads = [0]
+
+    def fetch(url: str) -> str:
+        reads[0] += 1
+        return METRICS.format(overflow=reads[0] * 10, lost=0)
+
+    read_fd, write_fd = os.pipe()
+    stdin, to_child = os.fdopen(read_fd, "r"), os.fdopen(write_fd, "w")
+    stdout = io.StringIO()
+    tetragon = TetragonDrops("http://t/metrics", fetch=fetch)
+    result: list[int] = []
+    thread = threading.Thread(
+        target=lambda: result.append(
+            run_child(
+                [sys.executable, "-c", "import sys; sys.stdin.read()"],
+                ListSink(),
+                stdin=stdin,
+                stdout=stdout,
+                tick_interval=0.05,
+                tetragon_drops=tetragon,
+                drop_windows=DropWindows(quiet=0.05),
+                drop_interval=0.05,
+            )
+        )
+    )
+    thread.start()
+    try:
+        wait_for(
+            lambda: any(isinstance(m, EventsDropped) for m in child_messages(stdout))
+        )
+        to_child.write(encode(Shutdown()))
+        to_child.flush()
+        thread.join(timeout=10)
+    finally:
+        to_child.close()
+    assert result == [0]
+    messages = child_messages(stdout)
+    reported = [m for m in messages if isinstance(m, EventsDropped)]
+    assert {(m.source, m.container) for m in reported} == {("tetragon_export", None)}
+    # Every increase after the first read is reported, the last at shutdown.
+    assert sum(m.count for m in reported) == (reads[0] - 1) * 10
+    final = messages[-1]
+    assert isinstance(final, Stats)
+    assert final.counts["tetragon_export_dropped"] == (reads[0] - 1) * 10
 
 
 # OTel export of the live correlator's output.

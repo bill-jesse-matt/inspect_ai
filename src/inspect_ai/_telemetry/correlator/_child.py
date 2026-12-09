@@ -2,7 +2,10 @@
 
 Two reader threads put events and messages on one queue, and the main thread
 (the worker) does all the attribution and export. The stdin reader answers
-heartbeats at once, with the worker's progress.
+heartbeats at once, with the worker's progress. The queue holds at most
+`max_queued` items; Tetragon events that arrive when it is full are discarded,
+and a drop reporter thread tells Inspect about them, and about the events
+Tetragon dropped, as `EventsDropped` messages.
 """
 
 import json
@@ -16,6 +19,7 @@ from typing import IO, Any, Callable, Literal, NamedTuple, Sequence
 from pydantic import BaseModel
 
 from .._registrations import ExecFinished, ExecRegistration, ExecStarted
+from ._drops import DropWindows, TetragonDrops
 from ._live import (
     EventOutput,
     LiveCorrelator,
@@ -42,6 +46,16 @@ from ._tetragon import parse_events
 logger = getLogger(__name__)
 
 PROCESS_SPAN_TYPE = "inspect_process_span"
+
+DEFAULT_MAX_QUEUED = 10_000
+"""Items the worker's queue holds before Tetragon events are discarded.
+
+The same as Tetragon's default export queue. At the worker's measured
+3,300 events/s that is 3 s of backlog, and 70-110 MB at the 7-11 KB per
+event measured in phase 6b.
+"""
+DEFAULT_DROP_INTERVAL = 1.0
+"""Seconds between reads of Tetragon's drop counters and reports of drops."""
 
 
 class JsonlSink:
@@ -152,6 +166,10 @@ def run_child(
     stats_interval: float = 5.0,
     ready_wait: float = 1.0,
     correlator: LiveCorrelator | None = None,
+    max_queued: int = DEFAULT_MAX_QUEUED,
+    tetragon_drops: TetragonDrops | None = None,
+    drop_windows: DropWindows | None = None,
+    drop_interval: float = DEFAULT_DROP_INTERVAL,
 ) -> int:
     """Correlate until Inspect sends `shutdown` or closes stdin.
 
@@ -170,11 +188,16 @@ def run_child(
         stats_interval: Seconds between `stats` messages.
         ready_wait: Seconds to wait for the first event before sending `ready`.
         correlator: The correlator to use; by default, one writing to `sink`.
+        max_queued: Items the queue holds before Tetragon events are discarded.
+        tetragon_drops: Reads Tetragon's drop counters, if they are watched.
+        drop_windows: Collects drops until they're reported; a new one by default.
+        drop_interval: Seconds between drop reports.
 
     Returns:
         0 after a shutdown, 1 if Tetragon's event stream ended.
     """
     correlator = correlator or LiveCorrelator(sink)
+    drops = drop_windows or DropWindows()
     items: queue.Queue[_Item] = queue.Queue()
     progress = _Progress()
     output = _Output(stdout)
@@ -187,11 +210,33 @@ def run_child(
         bufsize=1,
     )
     assert source.stdout is not None
-    _start_thread(_read_source, "correlator-event-reader", source.stdout, items)
+    _start_thread(
+        _read_source,
+        "correlator-event-reader",
+        source.stdout,
+        items,
+        max_queued,
+        drops,
+    )
     _start_thread(
         _read_stdin, "correlator-message-reader", stdin, items, progress, output
     )
+    stop_reporter = threading.Event()
+    reporter = _start_thread(
+        _report_drops,
+        "correlator-drop-reporter",
+        drops,
+        tetragon_drops,
+        output,
+        drop_interval,
+        stop_reporter,
+    )
     logger.info(f"Reading Tetragon events with: {' '.join(source_command)}")
+    if tetragon_drops is None:
+        logger.info(
+            "Tetragon's drop counters aren't watched; set INSPECT_TETRAGON_METRICS "
+            "to record the events Tetragon drops as gaps."
+        )
     # Ready once the stream delivers its first event, or after a wait, since
     # Tetragon may have nothing to report.
     ready_at: float | None = time.monotonic() + ready_wait
@@ -199,12 +244,29 @@ def run_child(
     exit_code = 0
     next_tick = time.monotonic()
     next_stats = next_tick + stats_interval
+    peak_depth = 0
+
+    def stats() -> dict[str, int]:
+        counts = dict(
+            correlator.counts,
+            discarded_events=drops.discarded,
+            discarded_host_events=drops.discarded_host,
+        )
+        if tetragon_drops is not None:
+            counts.update(
+                {f"{s}_dropped": n for s, n in tetragon_drops.totals.items()},
+                metrics_errors=tetragon_drops.errors,
+            )
+        return counts
+
     try:
         while True:
             try:
                 item: _Item | None = items.get(timeout=tick_interval)
             except queue.Empty:
                 item = None
+            else:
+                peak_depth = max(peak_depth, items.qsize() + 1)
             if ready_at is not None and (
                 (item is not None and item.kind == "event")
                 or time.monotonic() >= ready_at
@@ -247,17 +309,26 @@ def run_child(
                 next_tick = now + tick_interval
             if now >= next_stats:
                 counts = dict(
-                    correlator.counts,
+                    stats(),
                     held_events=correlator.held_events,
                     queue_depth=items.qsize(),
+                    queue_depth_peak=peak_depth,
                 )
                 output.send(Stats(counts=counts))
                 next_stats = now + stats_interval
+                peak_depth = 0
     finally:
         correlator.close()
         _stop_source(source)
+        stop_reporter.set()
+        reporter.join()
     _send_finalized(correlator, output)
-    output.send(Stats(counts=dict(correlator.counts)))
+    # Drops from the last interval, so none are lost at shutdown.
+    if tetragon_drops is not None:
+        tetragon_drops.poll(drops)
+    for message in drops.take_due(everything=True):
+        output.send(message)
+    output.send(Stats(counts=stats()))
     return exit_code
 
 
@@ -304,10 +375,34 @@ def _handle(correlator: LiveCorrelator, message: ParentMessage) -> bool:
     return True
 
 
-def _read_source(stream: IO[str], items: "queue.Queue[_Item]") -> None:
+def _read_source(
+    stream: IO[str],
+    items: "queue.Queue[_Item]",
+    max_queued: int,
+    drops: DropWindows,
+) -> None:
     for line in stream:
-        items.put(_Item("event", line))
+        # Messages from Inspect are never discarded, so they can take the
+        # queue slightly past the limit.
+        if items.qsize() >= max_queued:
+            drops.discard(line)
+        else:
+            items.put(_Item("event", line))
     items.put(_Item("source_end"))
+
+
+def _report_drops(
+    drops: DropWindows,
+    tetragon_drops: TetragonDrops | None,
+    output: "_Output",
+    interval: float,
+    stop: threading.Event,
+) -> None:
+    while not stop.wait(interval):
+        if tetragon_drops is not None:
+            tetragon_drops.poll(drops)
+        for message in drops.take_due():
+            output.send(message)
 
 
 def _read_stdin(
@@ -336,5 +431,9 @@ def _read_stdin(
     items.put(_Item("stdin_end"))
 
 
-def _start_thread(target: Callable[..., None], name: str, *args: Any) -> None:
-    threading.Thread(target=target, args=args, name=name, daemon=True).start()
+def _start_thread(
+    target: Callable[..., None], name: str, *args: Any
+) -> threading.Thread:
+    thread = threading.Thread(target=target, args=args, name=name, daemon=True)
+    thread.start()
+    return thread

@@ -86,6 +86,28 @@ class SampleFinalized(BaseModel):
     sample_uuid: str
 
 
+DropSource = Literal["correlator_queue", "tetragon_export", "tetragon_ringbuf"]
+"""Where events were dropped: the child's own queue, Tetragon's export queue
+(`tetragon_notify_overflowed_events_total`), or the kernel ring buffer
+(`tetragon_observer_ringbuf_events_lost_total`)."""
+
+
+class EventsDropped(BaseModel):
+    """Events that were dropped between `start_ns` and `end_ns`, so weren't attributed."""
+
+    type: Literal["events_dropped"] = "events_dropped"
+    source: DropSource
+    start_ns: int
+    end_ns: int
+    count: int
+    container: str | None = None
+    """Tetragon's truncated container ID of the dropped events, when known.
+
+    Known only for the child's own queue; Tetragon's counters can't tell which
+    containers lost events, so `None` means any sample running at the time.
+    """
+
+
 class Stats(BaseModel):
     """Counters since the child started."""
 
@@ -94,7 +116,8 @@ class Stats(BaseModel):
 
 
 ChildMessage = Annotated[
-    Ready | Heartbeat | SampleFinalized | Stats, Field(discriminator="type")
+    Ready | Heartbeat | SampleFinalized | EventsDropped | Stats,
+    Field(discriminator="type"),
 ]
 """A message from the child to Inspect."""
 

@@ -4,6 +4,7 @@ import os
 
 TETRAGON_SOURCE_ENV = "INSPECT_TETRAGON_SOURCE"
 DEFAULT_TETRAGON_SOURCE = "docker-exec:tetragon"
+TETRAGON_METRICS_ENV = "INSPECT_TETRAGON_METRICS"
 
 _DOCKER_EXEC = "docker-exec:"
 _GRPC = "grpc:"
@@ -12,6 +13,14 @@ _GRPC = "grpc:"
 def tetragon_source() -> str:
     """Return `INSPECT_TETRAGON_SOURCE`, or the default `docker-exec:tetragon`."""
     return os.environ.get(TETRAGON_SOURCE_ENV) or DEFAULT_TETRAGON_SOURCE
+
+
+def tetragon_metrics_url() -> str | None:
+    """Return `INSPECT_TETRAGON_METRICS`, the URL of Tetragon's Prometheus metrics.
+
+    When it is set, the correlator records the events Tetragon drops as gaps.
+    """
+    return os.environ.get(TETRAGON_METRICS_ENV) or None
 
 
 def tetra_command(source: str, *args: str) -> list[str]:

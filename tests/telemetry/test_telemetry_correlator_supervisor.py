@@ -1,6 +1,7 @@
 """The correlator's startup checks and its supervisor."""
 
 import contextlib
+import http.server
 import json
 import os
 import signal
@@ -41,7 +42,10 @@ from inspect_ai._telemetry._settings import (
 from inspect_ai._telemetry.correlator import _hooks as correlator_hooks
 from inspect_ai._telemetry.correlator._export import CLOSE_TIMEOUT, OTelGapExporter
 from inspect_ai._telemetry.correlator._protocol import SampleEnded, SampleStarted
-from inspect_ai._telemetry.correlator._source import TETRAGON_SOURCE_ENV
+from inspect_ai._telemetry.correlator._source import (
+    TETRAGON_METRICS_ENV,
+    TETRAGON_SOURCE_ENV,
+)
 from inspect_ai._telemetry.correlator._supervisor import CorrelatorSupervisor
 from inspect_ai._telemetry.otel._exporter import SampleTraceExporter
 from inspect_ai._telemetry.otel._mapping import SampleIds
@@ -61,6 +65,7 @@ def correlator_settings(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     monkeypatch.setenv(AGENT_TELEMETRY_ENV, "1")
     monkeypatch.setenv("INSPECT_DOCKER_EXEC", "api")
     monkeypatch.delenv(TETRAGON_SOURCE_ENV, raising=False)
+    monkeypatch.delenv(TETRAGON_METRICS_ENV, raising=False)
     commands: list[list[str]] = []
 
     async def endpoint() -> str:
@@ -199,6 +204,81 @@ def test_an_invalid_tetragon_source_stops_the_run(
     assert started == []
 
 
+@contextlib.contextmanager
+def metrics_server(body: str) -> Iterator[str]:
+    """Serve `body` as Tetragon's metrics; yields the URL."""
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(body.encode())
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}/metrics"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+DROP_COUNTERS = (
+    "tetragon_notify_overflowed_events_total 0\n"
+    "tetragon_observer_ringbuf_events_lost_total 0\n"
+)
+
+
+async def test_the_child_reads_tetragons_metrics_when_they_are_set(
+    correlator_settings: list[list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    commands: list[list[str]] = []
+
+    async def run(supervisor: CorrelatorSupervisor) -> None:
+        commands.append(supervisor._command)
+
+    monkeypatch.setattr(correlator_hooks, "run_correlator", run)
+    with metrics_server(DROP_COUNTERS) as url:
+        monkeypatch.setenv(TETRAGON_METRICS_ENV, url)
+        await correlator_hooks.start_correlator()
+    (command,) = commands
+    assert command[-2:] == ["--metrics", url]
+    monkeypatch.delenv(TETRAGON_METRICS_ENV)
+    await correlator_hooks.start_correlator()
+    assert "--metrics" not in commands[1]
+
+
+@pytest.mark.parametrize("body", ["tetragon_events_total 5\n", None])
+def test_unreadable_tetragon_metrics_stop_the_run(
+    correlator_settings: list[list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    body: str | None,
+) -> None:
+    started: list[str] = []
+    with contextlib.ExitStack() as stack:
+        # Port 9 (discard) is closed, so the request is refused.
+        url = (
+            stack.enter_context(metrics_server(body))
+            if body is not None
+            else "http://127.0.0.1:9/metrics"
+        )
+        monkeypatch.setenv(TETRAGON_METRICS_ENV, url)
+        with pytest.raises(PrerequisiteError) as excinfo:
+            started = run_eval(tmp_path)
+    message = str(excinfo.value.message)
+    assert f"{TETRAGON_METRICS_ENV} are set, but Tetragon's drop counters" in message
+    assert url in message
+    if body is not None:
+        assert "tetragon_notify_overflowed_events_total" in message
+    assert started == []
+
+
 def test_correlator_without_the_telemetry_extra_stops_the_run(
     correlator_settings: list[list[str]],
     monkeypatch: pytest.MonkeyPatch,
@@ -217,6 +297,8 @@ def test_correlator_without_the_telemetry_extra_stops_the_run(
 
 STUB = r"""
 import json, pathlib, sys, time
+
+from datetime import datetime
 
 directory = pathlib.Path(sys.argv[1])
 plan = json.loads((directory / "plan.json").read_text())
@@ -262,6 +344,19 @@ for line in sys.stdin:
             # The worker is a second behind the stream.
             progress = {"processed": seq, "last_event_ns": time.time_ns() - 10**9}
         send({"type": "heartbeat", "seq": seq, **progress})
+    elif message["type"] == "exec_finished" and mode == "drops":
+        # Reports drops over the second before the record's time: from the
+        # child's queue for its container, or Tetragon's without one.
+        end = round(datetime.fromisoformat(message["time"]).timestamp() * 1e9)
+        container = message["container_id"]
+        send({
+            "type": "events_dropped",
+            "source": "correlator_queue" if container else "tetragon_export",
+            "container": container[:31] if container else None,
+            "start_ns": end - 10**9,
+            "end_ns": end,
+            "count": message["pid"],
+        })
     elif message["type"] == "register" and mode == "crash_on_register":
         note(event="exit")
         sys.exit(5)
@@ -272,7 +367,9 @@ for line in sys.stdin:
             note(event="exit")
             sys.exit(6)
         samples.discard(message["sample_uuid"])
-        send({"type": "sample_finalized", "sample_uuid": message["sample_uuid"]})
+        # In "drops" mode, ended samples stay unfinalized.
+        if mode != "drops":
+            send({"type": "sample_finalized", "sample_uuid": message["sample_uuid"]})
     elif message["type"] == "shutdown":
         if mode == "ignore_shutdown":
             time.sleep(3600)
@@ -299,6 +396,7 @@ class Gap(NamedTuple):
     start_ns: int
     end_ns: int
     reason: str
+    dropped: int | None = None
 
 
 class GapRecorder:
@@ -306,8 +404,15 @@ class GapRecorder:
         self.gaps: list[Gap] = []
         self.closed = False
 
-    def gap(self, sample_uuid: str, start_ns: int, end_ns: int, reason: str) -> None:
-        self.gaps.append(Gap(sample_uuid, start_ns, end_ns, reason))
+    def gap(
+        self,
+        sample_uuid: str,
+        start_ns: int,
+        end_ns: int,
+        reason: str,
+        dropped: int | None = None,
+    ) -> None:
+        self.gaps.append(Gap(sample_uuid, start_ns, end_ns, reason, dropped))
 
     def close(self) -> None:
         self.closed = True
@@ -394,14 +499,19 @@ def started(marker: str, container_id: str = "c" * 64) -> ExecStarted:
     )
 
 
-def finished(marker: str) -> ExecFinished:
+def finished(
+    marker: str,
+    time: datetime | None = None,
+    pid: int = 100,
+    container_id: str | None = None,
+) -> ExecFinished:
     return ExecFinished(
         marker=marker,
-        time=datetime.now(timezone.utc),
+        time=time or datetime.now(timezone.utc),
         exit_code=0,
-        pid=100,
+        pid=pid,
         exec_id="x",
-        container_id=None,
+        container_id=container_id,
         error=None,
     )
 
@@ -655,6 +765,58 @@ def test_samples_are_finalized_at_shutdown_or_get_a_gap(tmp_path: Path) -> None:
     assert sorted(g.sample_uuid for g in s.gaps.gaps) == ["s2"]
 
 
+def test_the_childs_drops_are_gaps_for_the_sample_of_their_container(
+    tmp_path: Path,
+) -> None:
+    with stub(tmp_path, ["drops"]) as s:
+        supervisor = s.supervisor
+        for sample, container in (("s1", "a" * 64), ("s2", "b" * 64)):
+            supervisor.send(SampleStarted(sample_uuid=sample))
+            supervisor.send(registration(sample, sample_uuid=sample))
+            supervisor.send(started(sample, container_id=container))
+        at = datetime.now(timezone.utc)
+        supervisor.send(finished("s1", time=at, pid=7, container_id="a" * 64))
+        wait_for(lambda: len(s.gaps.gaps) == 1)
+        assert not supervisor.sample_complete("s1")
+        assert supervisor.sample_complete("s2")
+    (gap,) = s.gaps.gaps
+    end = round(at.timestamp() * 1e9)
+    assert gap == Gap("s1", end - 10**9, end, "correlator_queue_full", 7)
+    assert supervisor.dropped["correlator_queue"] == 7
+
+
+def test_tetragons_drops_are_gaps_for_every_sample_running_then(
+    tmp_path: Path,
+) -> None:
+    with stub(tmp_path, ["drops"]) as s:
+        supervisor = s.supervisor
+        supervisor.send(SampleStarted(sample_uuid="ended"))
+        supervisor.send(SampleStarted(sample_uuid="running"))
+        time.sleep(0.3)
+        supervisor.send(SampleEnded(sample_uuid="ended"))
+        time.sleep(0.3)
+        # The drops end before this sample starts.
+        drops_end = datetime.now(timezone.utc)
+        time.sleep(0.3)
+        supervisor.send(SampleStarted(sample_uuid="later"))
+        supervisor.send(registration("m", sample_uuid="running"))
+        supervisor.send(finished("m", time=drops_end, pid=40))
+        wait_for(lambda: len(s.gaps.gaps) == 2)
+        assert not supervisor.sample_complete("ended")
+        assert not supervisor.sample_complete("running")
+        assert supervisor.sample_complete("later")
+    end = round(drops_end.timestamp() * 1e9)
+    gaps = {g.sample_uuid: g for g in s.gaps.gaps if g.reason != "correlator_exited"}
+    assert gaps.keys() == {"ended", "running"}
+    # Each is clipped to the sample's own start and end.
+    running, ended = gaps["running"], gaps["ended"]
+    assert (running.reason, running.dropped) == ("tetragon_export_overflow", 40)
+    assert end - 10**9 < running.start_ns < end - 0.5e9
+    assert running.end_ns == end
+    assert (ended.reason, ended.dropped) == ("tetragon_export_overflow", 40)
+    assert end - 10**9 < ended.start_ns < ended.end_ns < end - 0.2e9
+
+
 def test_a_partial_line_from_a_child_is_discarded(tmp_path: Path) -> None:
     with stub(tmp_path, ["partial", "ok"]) as s:
         assert s.supervisor.wait_ready(10)
@@ -775,6 +937,25 @@ def test_a_gap_span_marks_the_sample_incomplete() -> None:
     (record,) = logs.get_finished_logs()
     assert record.log_record.attributes is not None
     assert record.log_record.attributes["inspect.telemetry.complete"] is False
+    assert "inspect.telemetry_gap.dropped_events" not in span.attributes
+
+
+def test_a_drop_gap_has_the_number_of_dropped_events() -> None:
+    spans, logs = InMemorySpanExporter(), InMemoryLogRecordExporter()
+    exporter = OTelGapExporter(
+        Providers(
+            Processors(SimpleSpanProcessor(spans), SimpleLogRecordProcessor(logs)),
+            HARNESS_EMITTER,
+        )
+    )
+    exporter.gap("s1", 1_000, 3_000, "tetragon_export_overflow", 12)
+    exporter.close()
+    (span,) = spans.get_finished_spans()
+    assert span.attributes is not None
+    assert span.attributes["inspect.telemetry_gap.reason"] == "tetragon_export_overflow"
+    assert span.attributes["inspect.telemetry_gap.dropped_events"] == 12
+    (record,) = logs.get_finished_logs()
+    assert str(record.log_record.body).startswith("12 events dropped")
 
 
 SWITCHES = [

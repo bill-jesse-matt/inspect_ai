@@ -21,6 +21,8 @@ from ._live import DEFAULT_HOLD
 from ._protocol import (
     ChildMessage,
     ContainerKnown,
+    DropSource,
+    EventsDropped,
     Heartbeat,
     HeartbeatRequest,
     ParentMessage,
@@ -53,16 +55,45 @@ means it won't recover.
 _WRITER_JOIN_TIMEOUT = 2.0
 
 
-GapReason = Literal["correlator_exited", "correlator_restart_limit"]
+GapReason = Literal[
+    "correlator_exited",
+    "correlator_restart_limit",
+    "correlator_queue_full",
+    "tetragon_export_overflow",
+    "tetragon_ringbuf_lost",
+]
+
+DROP_REASONS: dict[DropSource, GapReason] = {
+    "correlator_queue": "correlator_queue_full",
+    "tetragon_export": "tetragon_export_overflow",
+    "tetragon_ringbuf": "tetragon_ringbuf_lost",
+}
 
 
 class GapExporter(Protocol):
-    """Records a period in which no correlator read Tetragon's events."""
+    """Records a period in which process events may be missing.
+
+    Either no correlator was reading Tetragon's events, or events were dropped.
+    """
 
     def gap(
-        self, sample_uuid: str, start_ns: int, end_ns: int, reason: GapReason
+        self,
+        sample_uuid: str,
+        start_ns: int,
+        end_ns: int,
+        reason: GapReason,
+        dropped: int | None = None,
     ) -> None:
-        """Record a gap. Must not block, since it runs on the supervisor's thread."""
+        """Record a gap. Must not block, since it runs on the supervisor's thread.
+
+        Args:
+            sample_uuid: The affected sample.
+            start_ns: Start, in nanoseconds since the epoch.
+            end_ns: End, in nanoseconds since the epoch.
+            reason: Why events may be missing.
+            dropped: For drops, the events dropped in the window. Tetragon's
+                counters include all its events, not only the sample's.
+        """
         ...
 
     def close(self) -> None:
@@ -95,6 +126,8 @@ class _Ended(NamedTuple):
 
     start_ns: int
     end_ns: int
+    containers: frozenset[str]
+    """Its container IDs, to match drops reported after it ended."""
 
 
 _Item = ParentMessage | _ChildLine | _ChildExited | _Stop
@@ -208,6 +241,11 @@ class CorrelatorSupervisor:
     or when answers show items waiting and none processed for `stall_timeout`
     seconds (the worker is stuck). A child that processes items is kept
     however long its queue grows.
+
+    Events the child discards from its full queue, and those Tetragon's
+    counters show it dropped, are gaps too. The child's drops are gaps for the
+    sample whose container the events came from; Tetragon's can't be
+    attributed, so they're gaps for every sample running at the time.
     """
 
     def __init__(
@@ -294,6 +332,8 @@ class CorrelatorSupervisor:
         self._child: _Child | None = None
         self._generation = 0
         self.last_stats: dict[str, int] = {}
+        self.dropped: dict[DropSource, int] = dict.fromkeys(DROP_REASONS, 0)
+        """Dropped events reported by the children, by source."""
 
     def start(self) -> None:
         """Start the child and the supervisor thread."""
@@ -416,7 +456,9 @@ class CorrelatorSupervisor:
                     else:
                         # The child holds events and process spans until it
                         # finalizes the sample, after a grace period.
-                        self._ended[uuid] = _Ended(start_ns, end_ns)
+                        self._ended[uuid] = _Ended(
+                            start_ns, end_ns, self._sample_containers(uuid)
+                        )
                 self._containers = {
                     c: s for c, s in self._containers.items() if s != uuid
                 }
@@ -441,20 +483,67 @@ class CorrelatorSupervisor:
             for start in inflight.starts:
                 child.send(start)
 
-    def _record_gap(self, sample_uuid: str, start_ns: int, end_ns: int) -> None:
+    def _record_gap(
+        self,
+        sample_uuid: str,
+        start_ns: int,
+        end_ns: int,
+        reason: GapReason | None = None,
+        dropped: int | None = None,
+    ) -> None:
+        """Record a gap; without a reason, one from the child not running."""
         self._incomplete.add(sample_uuid)
-        reason: GapReason = (
-            "correlator_restart_limit" if self.failed else "correlator_exited"
-        )
+        if reason is None:
+            reason = "correlator_restart_limit" if self.failed else "correlator_exited"
         logger.warning(
             f"Process telemetry for sample {sample_uuid} has a gap of "
-            f"{(end_ns - start_ns) / 1e9:.1f} s ({reason})."
+            f"{(end_ns - start_ns) / 1e9:.1f} s ({reason}"
+            + (f", {dropped} events dropped" if dropped is not None else "")
+            + ")."
         )
         if self._gap_exporter is not None:
             try:
-                self._gap_exporter.gap(sample_uuid, start_ns, end_ns, reason)
+                if dropped is None:
+                    self._gap_exporter.gap(sample_uuid, start_ns, end_ns, reason)
+                else:
+                    self._gap_exporter.gap(
+                        sample_uuid, start_ns, end_ns, reason, dropped
+                    )
             except Exception as ex:
                 logger.warning(f"Exporting a correlator gap failed: {ex!r}")
+
+    def _sample_containers(self, sample_uuid: str) -> frozenset[str]:
+        return frozenset(c for c, s in self._containers.items() if s == sample_uuid)
+
+    def _dropped(self, message: EventsDropped) -> None:
+        """Record dropped events as gaps for the samples they may belong to."""
+        now = self._wall_clock_ns()
+        windows = [
+            (uuid, start_ns, now, self._sample_containers(uuid))
+            for uuid, start_ns in self._samples.items()
+        ] + [
+            (uuid, ended.start_ns, ended.end_ns, ended.containers)
+            for uuid, ended in self._ended.items()
+        ]
+        prefix = message.container
+        reason = DROP_REASONS[message.source]
+        for uuid, start_ns, end_ns, containers in windows:
+            if prefix is not None:
+                # The events came from this sample's container, so the window
+                # needs no clipping, which could be thrown off by the
+                # difference between Tetragon's clock and this one.
+                if any(c.startswith(prefix) for c in containers):
+                    self._record_gap(
+                        uuid, message.start_ns, message.end_ns, reason, message.count
+                    )
+            else:
+                start, end = (
+                    max(message.start_ns, start_ns),
+                    min(message.end_ns, end_ns),
+                )
+                if start <= end:
+                    self._record_gap(uuid, start, end, reason, message.count)
+        self.dropped[message.source] += message.count
 
     def _close_gap(self) -> None:
         assert self._gap_start is not None
@@ -515,6 +604,8 @@ class CorrelatorSupervisor:
                 self._heartbeat(message)
             case SampleFinalized():
                 self._ended.pop(message.sample_uuid, None)
+            case EventsDropped():
+                self._dropped(message)
             case Stats():
                 self.last_stats = message.counts
 
@@ -583,7 +674,9 @@ class CorrelatorSupervisor:
             # The child finalizes running samples too when it shuts down.
             end_ns = self._wall_clock_ns()
             for sample_uuid, start_ns in self._samples.items():
-                self._ended[sample_uuid] = _Ended(start_ns, end_ns)
+                self._ended[sample_uuid] = _Ended(
+                    start_ns, end_ns, self._sample_containers(sample_uuid)
+                )
         self._samples.clear()
         if child is None:
             self._lose_ended()

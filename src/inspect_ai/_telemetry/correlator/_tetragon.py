@@ -91,6 +91,41 @@ def parse_events(lines: Iterable[str]) -> ParsedEvents:
     return ParsedEvents(events, skipped)
 
 
+class PeekedEvent(NamedTuple):
+    time: int | None
+    """Nanoseconds since the epoch, or `None` if the line has no valid time."""
+    container: str | None
+    """The process's `docker` field, or `None` for a process outside a container."""
+
+
+# `tetra getevents` puts a space after some separators; the export file doesn't.
+_PEEK_TIME = re.compile(r'"time":\s*"([^"]+)"')
+_PEEK_DOCKER = re.compile(r'"docker":\s*"([^"]*)"')
+_PEEK_PARENT = re.compile(r'"parent":\s*\{')
+
+
+def peek_event(line: str) -> PeekedEvent:
+    """Read an event's time and container without parsing its JSON.
+
+    For events that are discarded unparsed, so the cost is a few searches. In
+    Tetragon's protojson the process comes before its parent, and the event's
+    own `time` is the last string-valued `time` (namespaces have `"time":{`).
+    """
+    times = _PEEK_TIME.findall(line)
+    try:
+        time = parse_time(times[-1]) if times else None
+    except ValueError:
+        time = None
+    docker = _PEEK_DOCKER.search(line)
+    parent = _PEEK_PARENT.search(line)
+    container = (
+        docker.group(1)
+        if docker is not None and (parent is None or docker.start() < parent.start())
+        else None
+    )
+    return PeekedEvent(time, container or None)
+
+
 def parse_time(value: str) -> int:
     """Return an RFC 3339 time with up to nanosecond precision as nanoseconds since the epoch.
 

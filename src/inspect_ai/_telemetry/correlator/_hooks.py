@@ -10,6 +10,7 @@ import sys
 from logging import getLogger
 
 import anyio
+import httpx
 
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.hooks._hooks import (
@@ -29,8 +30,15 @@ from inspect_ai.util._subprocess import subprocess
 from .._registrations import add_registration_listener, remove_registration_listener
 from .._settings import CORRELATOR_ENV, check_telemetry_settings, correlator_enabled
 from ..otel._hooks import exporter_installed
+from ._drops import parse_drop_counters
 from ._protocol import SampleEnded, SampleStarted
-from ._source import TETRAGON_SOURCE_ENV, tetra_command, tetragon_source
+from ._source import (
+    TETRAGON_METRICS_ENV,
+    TETRAGON_SOURCE_ENV,
+    tetra_command,
+    tetragon_metrics_url,
+    tetragon_source,
+)
 from ._supervisor import CorrelatorSupervisor
 
 logger = getLogger(__name__)
@@ -38,6 +46,7 @@ logger = getLogger(__name__)
 CORRELATOR_HOOKS_NAME = "correlator"
 READY_TIMEOUT = 30.0
 STATUS_TIMEOUT = 15
+METRICS_TIMEOUT = 10.0
 
 _supervisor: CorrelatorSupervisor | None = None
 _registered = False
@@ -60,8 +69,10 @@ async def check_correlator_prerequisites() -> str:
 
     Raises:
         PrerequisiteError: Agent telemetry is off, the telemetry extra isn't
-            installed, exec wouldn't use the Engine API, or Tetragon can't be
-            reached through `INSPECT_TETRAGON_SOURCE`.
+            installed, exec wouldn't use the Engine API, Tetragon can't be
+            reached through `INSPECT_TETRAGON_SOURCE`, or
+            `INSPECT_TETRAGON_METRICS` is set and doesn't give Tetragon's
+            drop counters.
     """
     check_telemetry_settings()
     if not exporter_installed():
@@ -109,7 +120,30 @@ async def check_correlator_prerequisites() -> str:
             f"{problem}. Start Tetragon, set {TETRAGON_SOURCE_ENV}, or unset "
             f"{CORRELATOR_ENV}."
         )
+    await check_tetragon_metrics()
     return source
+
+
+async def check_tetragon_metrics() -> None:
+    """Check that `INSPECT_TETRAGON_METRICS`, if set, gives Tetragon's drop counters.
+
+    Raises:
+        PrerequisiteError: The URL can't be read, or lacks the counters.
+    """
+    url = tetragon_metrics_url()
+    if url is None:
+        return
+    try:
+        async with httpx.AsyncClient(timeout=METRICS_TIMEOUT) as client:
+            response = await client.get(url)
+            response.raise_for_status()
+        parse_drop_counters(response.text)
+    except (httpx.HTTPError, ValueError) as ex:
+        raise PrerequisiteError(
+            f"{CORRELATOR_ENV} and {TETRAGON_METRICS_ENV} are set, but Tetragon's "
+            f"drop counters can't be read from {url!r}: {ex}. Start Tetragon with "
+            f"--metrics-server, correct {TETRAGON_METRICS_ENV}, or unset it."
+        ) from ex
 
 
 async def start_correlator() -> None:
@@ -138,6 +172,9 @@ async def start_correlator() -> None:
         "--source",
         source,
     ]
+    metrics = tetragon_metrics_url()
+    if metrics is not None:
+        command += ["--metrics", metrics]
     await run_correlator(CorrelatorSupervisor(command, gap_exporter=OTelGapExporter()))
 
 
