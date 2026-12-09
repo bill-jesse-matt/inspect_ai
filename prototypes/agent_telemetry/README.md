@@ -31,10 +31,14 @@ These settings serve the prototype's experiments. A real deployment would change
 | `stack/compose.yaml` | Tetragon (phase 6a), the OTel Collector and Jaeger, with ports published on the Docker host's loopback |
 | `stack/collector.yaml` | Collector pipelines: OTLP in; traces to Jaeger; traces and log records to the debug log and `/data/otel.jsonl`; Tetragon's JSON export, read by a filelog receiver, to `/data/tetragon.jsonl` |
 | `bench/exec_time.py` | Phase 2 benchmark: per-exec time of the Docker provider's CLI and Engine API exec paths |
+| `bench/load.py` | Phase 6b: runs one task from `tasks/workloads.py` and measures Tetragon's export, its drop counters, the correlator and the stack |
+| `vm/follow_export.py` | Phase 6b: counts Tetragon's JSON export by second, event type and container, inside the VM |
 | `tasks/scenarios.py` | Phase 3: mockllm scenario tasks with scripted `bash` calls |
 | `tasks/compose.yaml` | The scenarios' sandbox: the agent image, built on the Docker host, on a normal network |
 | `tasks/capture_fixtures.sh` | Phase 3: runs scenarios while Tetragon records and saves fixtures for phase 4 |
 | `tasks/summarize_log.py` | JSON summary of a scenario log's IDs, span tree, tool calls and sandbox execs |
+| `tasks/workloads.py` | Phase 6b: mockllm tasks for five legitimate workloads and two floods |
+| `tasks/workloads/` | Their sandboxes: pinned `python`, `rust` and `node` images, and the agent image with `pids_limit: 256` and 2 CPUs for floods |
 
 The scripts in `vm/` run inside the VM. Lima mounts the macOS home directory read-only at the same path, so they can be run from the repository checkout.
 
@@ -193,6 +197,27 @@ uv run pytest --runslow -m slow tests/telemetry -n 6                         # s
 - Settings that are set but can't take effect stop the run with `PrerequisiteError` before any sample starts. See "Startup checks" below.
 - Process spans have the same service name as the rest of the trace (`OTEL_SERVICE_NAME` or `inspect_ai`) and are named after the executable (`timeout`, `bash`). The resource attribute `inspect.emitter` is `correlator` for the child's spans and log records and `harness` for the Inspect process's. Search for a sample's trace as in phase 5; the process spans are in the same trace.
 - Tetragon is now a service of the stack (`container_name: tetragon`). It loads the policies in `stack/tetragon/policies/` at each start, so `clone-parent` survives restarts, and `start_tetragon.sh` starts that service. The collector reads the JSON export with its filelog receiver and writes it to `/data/tetragon.jsonl`, one OTLP log batch per line, with each export line as a record's `body.stringValue`.
+
+## Phase 6b
+
+Phase 6b measures the pipeline under legitimate load and floods, bounds the correlator's queue, and records dropped events as gaps. Run from the repository root on macOS, with the stack running:
+
+```
+export DOCKER_CONTEXT=lima-telemetry
+uv run pytest tests/telemetry -k "drop or queue or peek or metrics"           # unit tests, no Docker needed
+uv run python prototypes/agent_telemetry/bench/load.py run cpython            # all switches on
+uv run python prototypes/agent_telemetry/bench/load.py run cpython --config off
+uv run python prototypes/agent_telemetry/bench/load.py run exec_flood -T seconds=30 \
+    --tetragon-flag=--cgroup-rate=2000,1s
+uv run python prototypes/agent_telemetry/bench/load.py summarize /tmp/agent-telemetry/load/*
+uv run pytest --runslow -m slow tests/telemetry -k flood                      # alone, not with -n
+```
+
+- `tasks/workloads.py` has the workloads (`cpython`, `git`, `ripgrep`, `npm`, `pytest`) and floods (`exec_flood`, `burst_with_curl`) as mockllm tasks. Sources and images are pinned.
+- `bench/load.py run` runs one task through `eval()` and writes `result.json`, the eval log and the registrations to a directory under `--out`. `--config` is `full` (all switches, including `INSPECT_TETRAGON_METRICS`), `tetragon` (switches unset, Tetragon running) or `off` (switches unset, Tetragon stopped). `--tetragon-flag` recreates Tetragon with extra flags for the run, and `--policy` loads extra TracingPolicy files for it; both are undone afterwards. Fork tracking (commit 16) reuses it with `--policy`.
+- While the task runs, `vm/follow_export.py` (in the VM, through `limactl shell`) counts Tetragon's JSON export by second, event type and container, and the runner scrapes Tetragon's metrics every second, samples the correlator child's CPU time and queue depth, and the stack's memory with `docker stats`. Afterwards it reads the sample's trace from Jaeger for gaps, missing roots and process spans.
+- `INSPECT_TETRAGON_METRICS` is the URL of Tetragon's Prometheus metrics (`http://localhost:2112/metrics` through Lima). With it set, the correlator records Tetragon's drops as gaps.
+
 
 ## Results
 
@@ -687,3 +712,129 @@ Fixes for a code review of phase 6a, one commit each:
 - The restart limit, heartbeats and partial lines with the real child; they're tested with the stub.
 - The 24-hour backstop beyond a fake clock, and samples retried with `retry_on_error`.
 - Load: event rates, floods, and the cost of rerunning attribution (phase 6b).
+
+### Phase 6b
+
+Run 2026-12-09 from macOS against the VM (4 CPUs, 8 GiB) with Tetragon v1.8.0, the collector (contrib 0.166.0) and Jaeger 2.23.0. Commits 12–15 of the plan; fork tracking (16) is separate. Results are from single runs except where two values are given.
+
+#### How drops become gaps
+
+- **The child's queue.** The worker's queue holds at most 10,000 items (`--max-queued`). The event reader discards Tetragon lines that arrive when it is full; messages from Inspect are never discarded. A discarded line isn't parsed: a few regex searches give its time and the process's container, and lines from host processes, which the correlator ignores anyway, are only counted.
+- **Tetragon's counters.** With `INSPECT_TETRAGON_METRICS` set, the child reads `tetragon_notify_overflowed_events_total` (export queue) and `tetragon_observer_ringbuf_events_lost_total` (ring buffer) every second. An increase is a window from the previous successful read to this one. A failed read is retried at the next interval, whose window then covers both. If the URL is set but doesn't give both counters at run start, the run stops with `PrerequisiteError`, as for the other correlator settings.
+- **The child's OTel export.** The SDK's batch processors drop their oldest item when their 2,048-item queue is full. The child counts these drops from the SDK's own metrics (`OTEL_PYTHON_SDK_INTERNAL_METRICS_ENABLED` is set only while its processors are created) through an in-memory metric reader.
+- **Tetragon's throttling.** With `--cgroup-rate` on, Tetragon sends `process_throttle` events when it starts and stops dropping a cgroup's process events. The child turns the window between them into a drop for the container named in the cgroup. Before this phase the correlator skipped these events.
+- **A stream that is behind (fix found by the floods).** When Tetragon queues events instead of dropping them, the stream can be many seconds behind. The correlator keeps an ended sample's state for up to 60 s past its 10 s grace while the stream is behind the sample's end, meaning it is still delivering events more than 2 s old. If the state is discarded while behind, as at run end, the part the stream hadn't reached becomes a `correlator_behind` gap for that sample. Before this, those events were lost without a gap.
+- **Reporting.** A drop reporter thread in the child merges drops into windows per source and container, and sends a window as an `events_dropped` message once no drop has been added for 1 s, or once it has been open for 5 s. Ongoing throttles are reported the same way.
+- **Gaps.** The supervisor turns each message into `telemetry_gap` records (span and log record) with `inspect.telemetry_gap.reason` (`correlator_queue_full`, `correlator_export_full`, `tetragon_export_overflow`, `tetragon_ringbuf_lost`, `tetragon_throttled`, `correlator_behind`) and, except for throttling and backlogs, `inspect.telemetry_gap.dropped_events`. Drops from a known container go to that container's sample; the others, which can't be attributed, go to every sample running in the window, clipped to the sample's start and end. Ended samples that the child hasn't finalized are included. The sample is then incomplete, as for the other gaps.
+
+#### Legitimate workloads
+
+All switches on, from `bench/load.py`. Events are those in Tetragon's JSON export for the sample's container; rates are per 1-second window of Tetragon's timestamps; averages are over the sample's whole run. No policy matched, so there were no kprobe events.
+
+| Workload | Events (exec / exit) | Exported | Avg/s exec, exit | Peak/s exec, exit (both) | Drops (overflow, ring buffer) | Peak correlator queue | Correlator CPU | Gaps | Wall s: full / Tetragon only / off |
+|---|---|---|---|---|---|---|---|---|---|
+| CPython 3.13.1 `./configure && make -j4` | 17,102 (7,883 / 9,219) | 179 MiB | 81, 95 | 463, 773 (1,236) | 0, 0 | 24 / 283 | 15–16 s | none | 97, 87 / 79 / 64, 65 |
+| git 2.47.1 `make -j4` | 6,299 (3,124 / 3,175) | 69 MiB | 52, 53 | 548, 587 (1,135) | 0, 0 | 63 | 7.8 s | none | 60 / 50 / 45 |
+| ripgrep 14.1.1 `cargo build --release` | 205 (102 / 103) | 2 MiB | 4, 4 | 19, 18 (35) | 0, 0 | 7 | 1.3 s | none | 26 / 24 / 23 |
+| Bootstrap 5.3.8 `npm ci` (864 packages) | 70 (35 / 35) | 1 MiB | 2, 2 | 11, 15 (26) | 0, 0 | 7 | 1.0 s | none | 34, 15 / 16 / 15 |
+| pytest 8.3.4's own suite, `-n 4` | 656 (321 / 335) | 7 MiB | 6, 6 | 43, 42 (85) | 0, 0 | 70 | 2.3 s | none | 52 / 44 / 41 |
+
+- **Largest legitimate burst: 1,236 events/s** for one container, in CPython's `configure` (1,079 in the second run). Builds are the only workloads with many processes: `cargo` and `npm` start few, and pytest runs its tests in its own processes.
+- **No legitimate workload caused drops**: Tetragon's two counters didn't change, the correlator's queue never came near its limit, and no trace had a gap or a missing root.
+- **Overhead.** With all switches on, CPython took 34–52% longer than with Tetragon stopped (`configure` 13 s off, 17 s with Tetragon alone, 20–30 s with everything), git 33% and pytest 27%. Tetragon alone accounts for 7–22%. The rest is in the VM: `tetra getevents` encodes each event as JSON for the correlator's stream, and `docker exec` carries it, while the build uses all 4 CPUs. The correlator itself runs on macOS at up to 16% of one core. ripgrep and npm (few processes) were within run-to-run noise; npm's first full run took 34 s and its second 15 s, from the network.
+- **Projects.** All finish within 2 minutes on this VM (an M1), well under the 15-minute limit, so none was replaced for time.
+  - git rather than a kernel `tinyconfig` build, since the `python` image has git's build dependencies and lacks the kernel's (`flex`, `bison`, `bc`).
+  - Bootstrap 5.3.8 rather than 5.3.3, whose `hugo-bin` postinstall installs an x86-64 binary on arm64 and fails.
+  - pytest's own test suite rather than black's, which had 24–56 failures with current dependency releases. pytest 8.3.4's suite still has 6 failures and 1 error from them (3,624 passed); failures don't fail the workload.
+  - The images are pinned by digest, and the CPython and git tarballs by SHA-256. Each workload uses the sandbox's normal network.
+- **Other observations.** Tetragon's `event_cache_fetch_failures_total` rose by 20–123 per run, and the correlator skipped 8–18 `malformed process_exit` events per build (exit events without the process's exec ID). Once, outside any sample, the runner printed asyncio's `InvalidStateError` traceback; this is the race in short Engine API requests recorded in phase 2, and the sample was unaffected.
+
+#### Floods
+
+`exec_flood` runs 4 shell loops of `/bin/true` for 20 or 60 s in the flood sandbox (2 CPUs, `pids_limit: 256`). `burst_with_curl` does the same for 20 s, with `curl https://example.com` after 10 s. "Generated" is Tetragon's own count of exec and exit events (`tetragon_events_total`); "export file" is what the runner found in the export for the container, and "stream" is what reached the correlator through `tetra getevents`.
+
+| Run | Tetragon flags | Generated | Export file | Stream | Overflow counter | Gaps on the sample | curl | Peak MiB: Tetragon / collector |
+|---|---|---|---|---|---|---|---|---|
+| `exec_flood` 20 s | default queue (10,000) | 100,056 | 31,466 | 25,577 | 136,733 | 3 × `tetragon_export_overflow` (18 s), 1 × `correlator_export_full` (253 records) | — | 685 / 341 |
+| `burst_with_curl` 20 s | default queue | 92,656 | 28,209 | 22,843 | 127,293 | 3 × overflow, `correlator_behind` 15.6 s | in a gap | 659 / 445 |
+| `exec_flood` 20 s | `--event-queue-size=100000` | 107,116 | 49,693 | 23,203 | 0 | `correlator_behind` 22.3 s (none before the fix) | — | 750 / 736 |
+| `burst_with_curl` 20 s | `--event-queue-size=100000` | 84,320 | 53,896 | 21,853 | 0 | `correlator_behind` 19.3 s | in the gap | 683 / 679 |
+| `exec_flood` 60 s | `--event-queue-size=100000` | 244,412 | 87,782 | 54,243 | 188,343 | `correlator_behind` 53 s, 4 × overflow | — | 1,465 / 518 |
+| `exec_flood` 20 s | `--cgroup-rate=2000,1s` | 72,778 | 25,221 | 24,853 | 91,120 | 3 × overflow | — | 524 / 366 |
+| `burst_with_curl` 20 s | `--cgroup-rate=2000,1s` | 81,067 | 29,273 | 21,967 | 103,163 | 3 × overflow, `tetragon_throttled` 15 s + 7 s | recorded | 534 / 381 |
+| `cpython` | `--cgroup-rate=2000,1s` | 17,528 | 17,102 | 17,483 | 0 | none (no throttling) | — | 239 / 506 |
+
+- **Rates.** The floods generated 3,600–5,400 events/s on average, 3–4 times the largest legitimate burst. The export file received 4,400–7,400 events in its busiest second, and the `tetra getevents` stream through `docker exec` delivered about 850–1,250 events/s to the correlator. The correlator's worker handles about 3,300 events/s (66,000 fixture events in 20 s with the OTel sink), so its queue never filled (peak 843) and the stream is the bottleneck. At that rate the OTel SDK's log processor drops records, and one flood run recorded 253 such drops.
+- **Tetragon's overflow counter counts each listener's drops.** The export file and each `tetra getevents` client have their own queue of `--event-queue-size` events, and in the first run the counter (136,733) is close to the sum of the two listeners' shortfalls (68,590 + 74,479). So it isn't the number of events lost to any one consumer. `tetragon_observer_ringbuf_events_lost_total` stayed 0 in every run.
+- **Gaps.** Every flood run left gaps on its sample covering the flood, and the root span or a gap span has `inspect.telemetry.complete=false`. Gaps from Tetragon's counters go to every sample running at the time, since the counters don't say whose events were dropped; only one sample ran here.
+- **No component crashed.** The stack's restart counts and start times didn't change, and no correlator was restarted. The collector peaked at 736 MiB, Jaeger at 645 MiB, and Tetragon at 1,465 MiB in the 60-second flood with the larger queue.
+- **The action in the burst** was recorded only in the `--cgroup-rate` run; in the other two it fell inside a gap, so the trace shows the call had unobserved activity.
+- **Jaeger 2.23's query API returned 500** (a panic in `KeyValue.MarshalProto`) for a trace that was still receiving spans; the same query succeeded later. The slow test retries.
+
+#### `--cgroup-rate`
+
+With `--cgroup-rate=2000,1s`, Tetragon's throttling didn't give a clearer signal than drops:
+
+- The export queue still overflowed (91,120 and 103,163 against 127,293–136,733 without it).
+- Throttle events travel through the same queues and were lost with the rest: in the burst run Tetragon counted 3 and the stream delivered only the first start, so the correlator closed the throttle at shutdown. The 20-second `exec_flood` run produced none at all.
+- When one arrives, it does identify the container: its `cgroup` is `docker-<container ID>.scope`, padded with NUL bytes. The correlator now records the window as a `tetragon_throttled` gap for that container's sample (before this phase it skipped these events).
+- CPython wasn't throttled.
+
+Recommendation: leave it off, as notes 6.10 recommends. The correlator handles throttle events if someone turns it on.
+
+#### Tetragon flags
+
+The stack now runs Tetragon with **`--event-queue-size=100000`**; the other flags are unchanged and `--cgroup-rate` stays off.
+
+- With it, the export file lost nothing in a 20-second flood (the default lost about 70%), so the offline backfill has the events. A 60-second flood still overflowed it.
+- The live stream doesn't get faster, so the backlog shows up as a `correlator_behind` gap instead of overflow gaps; at run end the stream's backlog is lost from the live path.
+- Cost: Tetragon's memory reached 1,465 MiB with a full queue, against 650–750 MiB in 20-second floods at either size and 160–760 MiB for the workloads (Tetragon's process cache keeps entries from earlier runs).
+
+#### Proposed flood threshold
+
+**2,000 exec and exit events per second from one container, in any 1-second window**, with any drop gap counting as a flood on its own. That is 1.6 times the largest legitimate burst (1,236) and about half the floods' average generated rate (3,600–5,400) and exported 1-second peaks (4,400–7,400). The margin is small, and phase 8's file and network policies will add events, so it should be measured again then.
+
+#### Pausing (commit 15): not implemented
+
+There was no reliable signal to pause on:
+
+- The drops that occurred were Tetragon's, which can't be attributed to a container, so pausing on them would pause every running sample.
+- The attributable signals didn't work under load. Throttle events were lost in the same overflow, and the correlator's own queue never filled because the stream delivers events more slowly than the worker handles them.
+- A pause on a per-container rate (the threshold above) is the design to try. It would need a reaction faster than Tetragon's queue fills (under a second at 10,000) and a decision about how paused time counts against sample time limits.
+
+#### Disk use and the VM
+
+The collector's file exporters write every record to `/data/otel.jsonl` and `/data/tetragon.jsonl` with no rotation. The flood runs wrote several GB, the VM's disk image on macOS grew to 25 GB, and macOS ran out of space (426 MB free). The guest's filesystem then returned I/O errors, and after a restart the VM no longer boots: it reaches the running state, but SSH never opens and the console log stays empty. Removing scratch files freed 0.5 GB, and macOS has since freed more (4.7 GB free). Repairing the guest's filesystem needs console access, or a new VM. The file exporters should get `rotation` limits before the next load test.
+
+#### Exit criteria (phase 6, for commits 12–15)
+
+- [x] Event rates for the legitimate workloads are recorded, and no legitimate workload causes drops.
+- [x] A deliberate flood produces a `telemetry_gap` record for the right sample and time window, and no component crashes. Tetragon's drops go to every sample running at the time.
+- [x] The README states the proposed flood threshold and whether `--cgroup-rate` should be on.
+
+#### Tests
+
+| Run | Passed | Failed | Skipped |
+|---|---|---|---|
+| `uv run pytest tests/telemetry -q`, switches unset | 385 | 0 | 74 |
+| The same, `--runtrio` | 51 | 0 | 408 |
+| `--runslow -m slow tests/telemetry -k flood` (VM) | see below | | |
+
+- **Unit tests** for the drops: `peek_event` on all fixture lines in both line formats; drop windows merging per container, reported when quiet or after 5 s; discarded host events counted but not reported; Tetragon's counters becoming windows between reads, across a failed read and a counter reset; the SDK's queue-full drops counted from its metrics; throttle events parsed and turned into windows that last until the stop or shutdown; a full queue discarding events and reporting them by container through the child loop, with the peak queue depth in its stats; the child reporting Tetragon's drops, including at shutdown; the supervisor recording drops as gaps for the container's sample, for every overlapping sample (clipped to each), and for a sample whose state was discarded while the stream was behind; a sample kept while the stream is behind and finalized once it catches up; the `INSPECT_TETRAGON_METRICS` startup check and the child's `--metrics` argument.
+- `make check` passes; mypy reported no errors (the 3 known errors in `tests/checkpoint/test_restore_repo.py` didn't appear).
+- **The flood slow test** ran three times on the VM. The first failure was Jaeger's 500, the second a too-narrow reason set (it lacked `correlator_behind`), and the third a too-narrow time window (the backlog gap ends at the sample's end, after sandbox cleanup). The final version wasn't run, because the VM stopped working.
+- **Not run, because the VM doesn't boot:** the slow telemetry suite, the regression run with all switches unset, and the count of `tetra getevents` processes in Tetragon's container. These should be run before relying on this phase.
+
+#### Differences from the plan
+
+- **More drop points than the plan named.** The correlator's own OTel export drops when its SDK queue fills, Tetragon's throttle events were skipped, and a stream that is behind lost events at a sample's end. All three are now gaps.
+- **`INSPECT_TETRAGON_METRICS` is a new setting** for Tetragon's metrics URL. Without it, Tetragon's drops aren't recorded and the child says so in its log at start.
+- **Tetragon's drops can't be attributed to a container,** so they're gaps for every running sample, not only the flooding one.
+- **Pausing (commit 15) wasn't implemented;** see above.
+- **Projects:** git instead of a kernel build, Bootstrap 5.3.8, and pytest's own suite; see the workload notes.
+
+#### Not tested
+
+- The slow suite, the regression run and the final flood test, after these changes (see "Tests").
+- Floods with several samples running at once, and ring-buffer drops (none occurred).
+- Fork tracking (commit 16), which will rerun `bench/load.py` with `--policy`.
