@@ -92,12 +92,15 @@ DropSource = Literal[
     "tetragon_export",
     "tetragon_ringbuf",
     "tetragon_throttle",
+    "stream_backlog",
 ]
 """Where events were dropped: the child's own queue, the child's OTel batch
 processors (spans and log records), Tetragon's export queue
 (`tetragon_notify_overflowed_events_total`), the kernel ring buffer
 (`tetragon_observer_ringbuf_events_lost_total`), or Tetragon's per-cgroup
-rate limit (`--cgroup-rate`), between its throttle start and stop events."""
+rate limit (`--cgroup-rate`), between its throttle start and stop events. A
+`stream_backlog` is the part of a sample that Tetragon's stream hadn't
+delivered when the child discarded the sample's state."""
 
 
 class EventsDropped(BaseModel):
@@ -108,13 +111,16 @@ class EventsDropped(BaseModel):
     start_ns: int
     end_ns: int
     count: int | None
-    """`None` for throttling, which Tetragon doesn't count per cgroup."""
+    """`None` for throttling and backlogs, whose events aren't counted."""
     container: str | None = None
     """Tetragon's truncated container ID of the dropped events, when known.
 
     Known only for the child's own queue; the other counts can't tell which
     containers lost events, so `None` means any sample running at the time.
     """
+    sample_uuid: str | None = None
+    """The sample whose events were lost, when it is known; then `container`
+    is `None`."""
 
 
 class Stats(BaseModel):

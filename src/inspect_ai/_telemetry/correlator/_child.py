@@ -29,6 +29,7 @@ from ._live import (
 )
 from ._protocol import (
     ContainerKnown,
+    EventsDropped,
     Heartbeat,
     HeartbeatRequest,
     ParentMessage,
@@ -202,6 +203,20 @@ def run_child(
     items: queue.Queue[_Item] = queue.Queue()
     progress = _Progress()
     output = _Output(stdout)
+
+    def behind(sample_uuid: str, start_ns: int, end_ns: int) -> None:
+        output.send(
+            EventsDropped(
+                source="stream_backlog",
+                sample_uuid=sample_uuid,
+                start_ns=start_ns,
+                end_ns=end_ns,
+                count=None,
+            )
+        )
+
+    # Sent before the sample's `sample_finalized`, while Inspect still has its times.
+    correlator.on_behind = behind
     # The source's stdin stays open while this process runs; see `events_command()`.
     source = subprocess.Popen(
         source_command,

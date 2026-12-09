@@ -635,6 +635,84 @@ def test_tick_time_doesnt_grow_with_the_sample_history() -> None:
     assert late < 3 * early + 0.001, (early, late)
 
 
+# A stream that is behind the end of a sample.
+
+START_NS = parse_time("2026-12-09T12:00:00Z")
+
+
+class Behind(NamedTuple):
+    correlator: LiveCorrelator
+    clock: FakeClock
+    wall: list[int]
+    reports: list[tuple[str, int, int]]
+
+    def advance(self, seconds: float) -> None:
+        self.clock.now += seconds
+        self.wall[0] += round(seconds * 1e9)
+
+
+def behind_correlator(max_drain: float = 60.0) -> Behind:
+    clock = FakeClock()
+    wall = [START_NS + 30 * 10**9]
+    reports: list[tuple[str, int, int]] = []
+    correlator = LiveCorrelator(
+        ListSink(),
+        clock=clock,
+        wall_clock_ns=lambda: wall[0],
+        sample_grace=10,
+        max_drain=max_drain,
+        on_behind=lambda *report: reports.append(report),
+    )
+    correlator.register(registration("m"))
+    correlator.exec_started(started("m", 100))
+    correlator.event(root())
+    correlator.sample_ended("s1")
+    return Behind(correlator, clock, wall, reports)
+
+
+def late_events(behind: Behind, seconds: range) -> None:
+    """Events stamped at `seconds` past the minute, arriving 20 s late, one a second."""
+    for second in seconds:
+        behind.advance(1)
+        behind.correlator.event(
+            tetragon("process_exec", 200 + second, parent=100, time=second)
+        )
+        behind.correlator.tick()
+
+
+def test_a_sample_is_kept_while_the_stream_is_behind_its_end() -> None:
+    behind = behind_correlator()
+    late_events(behind, range(11, 26))
+    # 15 s after the end, past the grace period, events from before it still arrive.
+    assert behind.correlator.take_finalized() == []
+    late_events(behind, range(31, 32))
+    assert behind.correlator.take_finalized() == ["s1"]
+    assert behind.reports == []
+
+
+def test_a_sample_discarded_while_the_stream_is_behind_is_reported() -> None:
+    behind = behind_correlator()
+    late_events(behind, range(11, 16))
+    behind.correlator.close()
+    assert behind.correlator.take_finalized() == ["s1"]
+    assert behind.reports == [
+        ("s1", parse_time("2026-12-09T12:00:15Z"), START_NS + 30 * 10**9)
+    ]
+    behind = behind_correlator(max_drain=2)
+    late_events(behind, range(11, 26))
+    assert behind.correlator.take_finalized() == ["s1"]
+    ((_, start, end),) = behind.reports
+    assert (start, end) == (parse_time("2026-12-09T12:00:22Z"), START_NS + 30 * 10**9)
+
+
+def test_a_quiet_stream_has_caught_up() -> None:
+    behind = behind_correlator()
+    behind.advance(10)
+    behind.correlator.tick()
+    assert behind.correlator.take_finalized() == ["s1"]
+    assert behind.reports == []
+
+
 # The child process's loop, with a script standing in for `tetra getevents`.
 
 

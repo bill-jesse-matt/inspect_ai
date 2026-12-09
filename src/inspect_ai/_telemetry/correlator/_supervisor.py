@@ -63,6 +63,7 @@ GapReason = Literal[
     "tetragon_export_overflow",
     "tetragon_ringbuf_lost",
     "tetragon_throttled",
+    "correlator_behind",
 ]
 
 DROP_REASONS: dict[DropSource, GapReason] = {
@@ -71,6 +72,7 @@ DROP_REASONS: dict[DropSource, GapReason] = {
     "tetragon_export": "tetragon_export_overflow",
     "tetragon_ringbuf": "tetragon_ringbuf_lost",
     "tetragon_throttle": "tetragon_throttled",
+    "stream_backlog": "correlator_behind",
 }
 
 
@@ -534,7 +536,12 @@ class CorrelatorSupervisor:
         prefix = message.container
         reason = DROP_REASONS[message.source]
         for uuid, start_ns, end_ns, containers in windows:
-            if prefix is not None:
+            if message.sample_uuid is not None:
+                if uuid == message.sample_uuid:
+                    self._record_gap(
+                        uuid, message.start_ns, message.end_ns, reason, message.count
+                    )
+            elif prefix is not None:
                 # The events came from this sample's container, so the window
                 # needs no clipping, which could be thrown off by the
                 # difference between Tetragon's clock and this one.

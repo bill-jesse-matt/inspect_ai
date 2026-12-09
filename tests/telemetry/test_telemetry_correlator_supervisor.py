@@ -367,6 +367,16 @@ for line in sys.stdin:
             note(event="exit")
             sys.exit(6)
         samples.discard(message["sample_uuid"])
+        if mode == "drops" and message["sample_uuid"].startswith("behind"):
+            now = time.time_ns()
+            send({
+                "type": "events_dropped",
+                "source": "stream_backlog",
+                "sample_uuid": message["sample_uuid"],
+                "start_ns": now - 10**9,
+                "end_ns": now,
+                "count": None,
+            })
         # In "drops" mode, ended samples stay unfinalized.
         if mode != "drops":
             send({"type": "sample_finalized", "sample_uuid": message["sample_uuid"]})
@@ -815,6 +825,24 @@ def test_tetragons_drops_are_gaps_for_every_sample_running_then(
     assert running.end_ns == end
     assert (ended.reason, ended.dropped) == ("tetragon_export_overflow", 40)
     assert end - 10**9 < ended.start_ns < ended.end_ns < end - 0.2e9
+
+
+def test_a_backlog_at_a_samples_end_is_a_gap_for_that_sample(tmp_path: Path) -> None:
+    with stub(tmp_path, ["drops"]) as s:
+        supervisor = s.supervisor
+        supervisor.send(SampleStarted(sample_uuid="behind"))
+        supervisor.send(SampleStarted(sample_uuid="other"))
+        supervisor.send(SampleEnded(sample_uuid="behind"))
+        wait_for(lambda: len(s.gaps.gaps) == 1)
+        assert not supervisor.sample_complete("behind")
+        assert supervisor.sample_complete("other")
+    (gap,) = [g for g in s.gaps.gaps if g.reason != "correlator_exited"]
+    assert (gap.sample_uuid, gap.reason, gap.dropped) == (
+        "behind",
+        "correlator_behind",
+        None,
+    )
+    assert gap.end_ns - gap.start_ns == 10**9
 
 
 def test_a_partial_line_from_a_child_is_discarded(tmp_path: Path) -> None:

@@ -21,7 +21,11 @@ What differs from offline is when records are emitted:
   or, when the worker has caught up with its queue, by the clock. If the root
   event arrives later, a record withdrawing the missing root is emitted.
 - A sample's state is kept until `sample_grace` seconds after Inspect reports
-  its end, or `max_sample_age` seconds after it was first seen.
+  its end, or `max_sample_age` seconds after it was first seen. While the
+  stream is behind the sample's end, it is kept for up to `max_drain` seconds
+  more, since its events may still be queued in Tetragon. If it is discarded
+  while the stream is still behind, `on_behind` gets the part of the sample
+  the stream hadn't reached.
 """
 
 import time
@@ -40,6 +44,11 @@ DEFAULT_HOLD = 5.0
 DEFAULT_ROOT_GRACE = 3.0
 DEFAULT_SAMPLE_GRACE = 10.0
 DEFAULT_MAX_SAMPLE_AGE = 24 * 3600.0
+DEFAULT_MAX_DRAIN = 60.0
+DEFAULT_LAG = 2.0
+"""Seconds behind real time at which a stream that is still delivering events
+counts as behind; more than the clock difference between Tetragon's host and
+this one."""
 
 LINKED = ("root", "descendant", "forged_marker")
 """Attributions that tie a process to a registered exec."""
@@ -111,6 +120,8 @@ class _Sample:
     uuid: str
     created_at: float
     ended_at: float | None = None
+    ended_ns: int | None = None
+    """When the end was reported, in nanoseconds since the epoch."""
     markers: dict[str, int] = field(default_factory=dict)
     """Registered markers, with their order of registration."""
     containers: set[str] = field(default_factory=set)
@@ -159,6 +170,9 @@ class LiveCorrelator:
         root_grace: float = DEFAULT_ROOT_GRACE,
         sample_grace: float = DEFAULT_SAMPLE_GRACE,
         max_sample_age: float = DEFAULT_MAX_SAMPLE_AGE,
+        max_drain: float = DEFAULT_MAX_DRAIN,
+        lag: float = DEFAULT_LAG,
+        on_behind: Callable[[str, int, int], None] | None = None,
     ) -> None:
         """Create a correlator.
 
@@ -174,6 +188,13 @@ class LiveCorrelator:
             sample_grace: Seconds after a sample ends before its state is discarded.
             max_sample_age: Seconds after a sample is first seen before its state
                 is discarded, whether or not it has ended.
+            max_drain: Seconds after `sample_grace` that a sample's state is
+                kept while the stream is behind its end.
+            lag: Seconds behind the clock at which a stream that is still
+                delivering events is behind.
+            on_behind: Called with a sample's UUID and the start and end, in
+                nanoseconds since the epoch, of the part the stream hadn't
+                reached when its state was discarded.
         """
         self._sink = sink
         self._clock = clock
@@ -184,6 +205,13 @@ class LiveCorrelator:
         """Tetragon's timestamp of the latest event added."""
         self._sample_grace = sample_grace
         self._max_sample_age = max_sample_age
+        self._max_drain = max_drain
+        self._lag_ns = round(lag * 1e9)
+        self.on_behind = on_behind
+        self._received_at: float | None = None
+        """When the latest timestamped event was added, by `clock`."""
+        self._delay_ns = 0
+        """How far that event's timestamp was behind `wall_clock_ns` when it was added."""
         self._execs: dict[str, _ExecRecords] = {}
         self._samples: dict[str, _Sample] = {}
         self._containers: dict[str, str] = {}
@@ -237,16 +265,18 @@ class LiveCorrelator:
         sample = self._samples.get(sample_uuid)
         if sample is not None and sample.ended_at is None:
             sample.ended_at = self._clock()
+            sample.ended_ns = self._wall_clock_ns()
 
     # Input from Tetragon.
 
     def event(self, event: Event) -> None:
         """Add a Tetragon event. Events outside any container are dropped."""
         self.counts["events"] += 1
-        if event.time is not None and (
-            self._stream_ns is None or event.time > self._stream_ns
-        ):
-            self._stream_ns = event.time
+        if event.time is not None:
+            self._received_at = self._clock()
+            self._delay_ns = self._wall_clock_ns() - event.time
+            if self._stream_ns is None or event.time > self._stream_ns:
+                self._stream_ns = event.time
         prefix = event.process.container
         if prefix is None:
             self.counts["host_events"] += 1
@@ -275,6 +305,10 @@ class LiveCorrelator:
             finish = (
                 sample.ended_at is not None
                 and now - sample.ended_at >= self._sample_grace
+                and (
+                    not self._behind(sample)
+                    or now - sample.ended_at >= self._sample_grace + self._max_drain
+                )
             ) or now - sample.created_at >= self._max_sample_age
             if (
                 finish
@@ -548,7 +582,28 @@ class LiveCorrelator:
                 )
             )
 
+    def _behind(self, sample: _Sample) -> bool:
+        """Whether events from before the sample's end may still be on their way.
+
+        A stream that has gone quiet has delivered what it had, so the stream
+        is behind only while it delivers events that are `lag` seconds old.
+        """
+        if sample.ended_ns is None or self._received_at is None:
+            return False
+        if self._stream_ns is not None and self._stream_ns >= sample.ended_ns:
+            return False
+        return (
+            self._clock() - self._received_at < self._lag_ns / 1e9
+            and self._delay_ns > self._lag_ns
+        )
+
     def _discard(self, sample: _Sample) -> None:
+        if self._behind(sample):
+            assert sample.ended_ns is not None
+            self.counts["samples_behind"] += 1
+            if self.on_behind is not None:
+                start = self._stream_ns if self._stream_ns is not None else 0
+                self.on_behind(sample.uuid, start, sample.ended_ns)
         del self._samples[sample.uuid]
         for marker in sample.markers:
             self._execs.pop(marker, None)
