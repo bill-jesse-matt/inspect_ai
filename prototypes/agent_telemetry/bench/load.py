@@ -100,7 +100,10 @@ def main() -> None:
         return
     if os.environ.get("DOCKER_CONTEXT") != "lima-telemetry":
         sys.exit("Set DOCKER_CONTEXT=lima-telemetry.")
-    task_args = dict(arg.split("=", 1) for arg in args.task_args)
+    task_args = {
+        key: yaml.safe_load(value)
+        for key, value in (arg.split("=", 1) for arg in args.task_args)
+    }
     name = "-".join(
         part
         for part in (
@@ -129,7 +132,7 @@ def main() -> None:
 
 def measure(
     task: str,
-    task_args: dict[str, str],
+    task_args: dict[str, Any],
     config: str,
     tetragon_flags: list[str],
     policies: list[Path],

@@ -39,6 +39,8 @@ PYTEST_TEST_PINS = (
     "pytest-xdist==3.6.1 attrs==24.3.0 pygments==2.18.0 setuptools==75.6.0"
 )
 CLONE = "git -c advice.detachedHead=false clone -q --depth 1 --branch"
+# `bash()` runs a login shell, whose profile drops the image's cargo directory from PATH.
+CARGO = "/usr/local/cargo/bin/cargo"
 
 # Each call's output goes to a log file in the sandbox, and only its tail is returned.
 WORKLOADS: dict[str, tuple[str, list[str]]] = {
@@ -67,8 +69,8 @@ WORKLOADS: dict[str, tuple[str, list[str]]] = {
         "rust",
         [
             f"{CLONE} {RIPGREP_TAG} https://github.com/BurntSushi/ripgrep"
-            " && cd ripgrep && cargo fetch --locked -q",
-            "cd ripgrep && cargo build --release --locked -j4 > /tmp/cargo.log 2>&1"
+            f" && cd ripgrep && {CARGO} fetch --locked -q",
+            f"cd ripgrep && {CARGO} build --release --locked -j4 > /tmp/cargo.log 2>&1"
             " && ./target/release/rg --version",
         ],
     ),
