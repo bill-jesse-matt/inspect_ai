@@ -1,0 +1,49 @@
+# Traces go to Jaeger, the debug log and a file; log records go to the debug log and the file,
+# since Jaeger stores only traces. Tetragon's raw JSON export goes to its own file, where each
+# record's body is one line of the export. Read the files with:
+#   docker compose -f prototypes/agent_telemetry/stack/compose.yaml cp collector:/data/otel.jsonl -
+#   docker compose -f prototypes/agent_telemetry/stack/compose.yaml cp collector:/data/tetragon.jsonl -
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+  filelog/tetragon:
+    # Tetragon rotates tetragon.log to tetragon-<time>.log; fingerprints keep
+    # rotated files from being read twice.
+    include: [/var/log/tetragon/tetragon*.log]
+    start_at: end
+    resource:
+      service.name: tetragon
+
+processors:
+  batch: {}
+
+exporters:
+  debug:
+    verbosity: basic
+  file:
+    path: /data/otel.jsonl
+  file/tetragon:
+    path: /data/tetragon.jsonl
+  otlp_grpc/jaeger:
+    endpoint: jaeger:4317
+    tls:
+      insecure: true
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlp_grpc/jaeger, debug, file]
+    logs:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [debug, file]
+    logs/tetragon:
+      receivers: [filelog/tetragon]
+      processors: [batch]
+      exporters: [file/tetragon]

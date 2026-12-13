@@ -1,6 +1,6 @@
 import contextlib
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import NamedTuple
 
@@ -36,6 +36,9 @@ class SandboxConfig:
         requires_docker: skip these cases when Docker isn't installed.
         xfails: check name -> reason, for checks this sandbox can't satisfy.
         skips: check name -> reason, for checks inapplicable to this configuration.
+        docker_exec: value of `INSPECT_DOCKER_EXEC` for the checks, so the
+            Docker configurations cover both exec paths whatever the shell sets.
+            None for the local sandbox.
     """
 
     id: str
@@ -44,6 +47,7 @@ class SandboxConfig:
     requires_docker: bool
     xfails: dict[str, str] = field(default_factory=dict)
     skips: dict[str, str] = field(default_factory=dict)
+    docker_exec: str | None = None
 
 
 def _compose(name: str) -> str:
@@ -81,6 +85,7 @@ SANDBOX_CONFIGS = [
         skips={
             "test_read_file_not_allowed": "root can read files without read bits",
         },
+        docker_exec="cli",
     ),
     # A non-root user, so read-only/permission semantics hold.
     SandboxConfig(
@@ -88,6 +93,7 @@ SANDBOX_CONFIGS = [
         env_type=DockerSandboxEnvironment,
         config=_compose("test_sandbox_compose.yaml"),
         requires_docker=True,
+        docker_exec="cli",
     ),
     # Alpine's busybox coreutils differ from GNU, and this broke things in the past.
     SandboxConfig(
@@ -95,7 +101,16 @@ SANDBOX_CONFIGS = [
         env_type=DockerSandboxEnvironment,
         config=_compose("test_sandbox_compose_alpine.yaml"),
         requires_docker=True,
+        docker_exec="cli",
     ),
+]
+
+
+# The Docker configurations again, with exec through the Docker Engine API.
+SANDBOX_CONFIGS += [
+    replace(cfg, id=f"{cfg.id}-api", docker_exec="api")
+    for cfg in SANDBOX_CONFIGS
+    if cfg.env_type is DockerSandboxEnvironment
 ]
 
 
@@ -173,7 +188,9 @@ async def _config_and_env(
 
 # Must stay function-scoped: skips and xfails apply to individual checks.
 @pytest.fixture
-def sandbox_env(request, _config_and_env: ConfigAndEnv) -> SandboxEnvironment:
+def sandbox_env(
+    request, monkeypatch: pytest.MonkeyPatch, _config_and_env: ConfigAndEnv
+) -> SandboxEnvironment:
     # Known failures vary per sandbox, so apply them here rather than on the
     # (shared, provider-agnostic) check functions. originalname is the check's
     # function name without the parametrize suffix.
@@ -183,6 +200,8 @@ def sandbox_env(request, _config_and_env: ConfigAndEnv) -> SandboxEnvironment:
     reason = _config_and_env.cfg.xfails.get(request.node.originalname)
     if reason is not None:
         request.node.add_marker(pytest.mark.xfail(reason=reason, strict=True))
+    if _config_and_env.cfg.docker_exec is not None:
+        monkeypatch.setenv("INSPECT_DOCKER_EXEC", _config_and_env.cfg.docker_exec)
 
     return _config_and_env.env
 

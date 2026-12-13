@@ -1,0 +1,7 @@
+# Sandbox for the cargo workload.
+services:
+  default:
+    # rust:1.91-bookworm manifest list (amd64 and arm64), created 2025-12-09.
+    image: rust:1.91-bookworm@sha256:c1e5f19e773b7878c3f7a805dd00a495e747acbdc76fb2337a4ebf0418896b33
+    command: ["sleep", "infinity"]
+    stop_grace_period: 1s

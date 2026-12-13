@@ -1,0 +1,11 @@
+# Sandbox for the floods: the agent image with a PID limit, so a flood can't exhaust the VM.
+services:
+  default:
+    image: agent-telemetry/agent:dev
+    build:
+      context: ../../sandbox
+      dockerfile: agent.Dockerfile
+    command: ["sleep", "infinity"]
+    pids_limit: 256
+    cpus: 2
+    stop_grace_period: 1s

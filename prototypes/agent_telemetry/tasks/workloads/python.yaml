@@ -1,0 +1,8 @@
+# Sandbox for the CPython, git and pytest workloads. The image is based on buildpack-deps, so it has
+# gcc, make, git and the libraries those builds need.
+services:
+  default:
+    # python:3.13-bookworm manifest list (amd64 and arm64), created 2026-12-04.
+    image: python:3.13-bookworm@sha256:24350ce1cdf71fde4eb3d42047cb2e822b461d9ec32308138e0fec7d450c4135
+    command: ["sleep", "infinity"]
+    stop_grace_period: 1s
